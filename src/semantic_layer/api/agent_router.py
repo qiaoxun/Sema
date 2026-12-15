@@ -1,9 +1,15 @@
-from fastapi import APIRouter
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+
+from semantic_layer.auth.context import CallerContext, require_caller_context
 
 router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
 
 
 @router.get("/ping")
-async def agent_ping() -> dict[str, str]:
+async def agent_ping(
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+) -> dict[str, str]:
     """Scaffold liveness check for the OpenAPI agent tool router (Spec 05)."""
     return {"status": "ok", "scope": "agent"}

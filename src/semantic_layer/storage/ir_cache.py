@@ -12,6 +12,11 @@ from semantic_layer.storage.db import MetadataDB
 logger = structlog.get_logger(__name__)
 
 
+def _safe_error_context(exc: BaseException) -> dict[str, str]:
+    """Return diagnostic fields that cannot expose DSNs or exception messages."""
+    return {"error_type": type(exc).__name__}
+
+
 @dataclass(frozen=True, slots=True)
 class DomainSnapshot:
     """Immutable compiled IR snapshot for a single published domain."""
@@ -186,7 +191,7 @@ class DomainIRCache:
                 raise
             except Exception as exc:  # noqa: BLE001 — background sync loop must survive transient errors
                 self._listener_healthy = False
-                logger.warning("ir_notify_reconnect", error=str(exc))
+                logger.warning("ir_notify_reconnect", **_safe_error_context(exc))
                 await asyncio.sleep(2)
 
     async def _poll_loop(self) -> None:
@@ -197,4 +202,4 @@ class DomainIRCache:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — background poll loop must survive transient errors
-                logger.warning("ir_poll_failed", error=str(exc))
+                logger.warning("ir_poll_failed", **_safe_error_context(exc))

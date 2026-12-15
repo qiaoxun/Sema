@@ -7,7 +7,11 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from semantic_layer.api.admin_router import router as admin_router
 from semantic_layer.api.agent_router import router as agent_router
 from semantic_layer.api.health import build_health_router
-from semantic_layer.api.mcp_server import create_mcp_http_app, create_mcp_server
+from semantic_layer.api.mcp_server import (
+    SqlRedactionMiddleware,
+    create_mcp_http_app,
+    create_mcp_server,
+)
 from semantic_layer.compute import ComputeExecutor
 from semantic_layer.config import Settings
 from semantic_layer.observability import configure_logging, metrics_response
@@ -30,10 +34,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings is not None:
         configure_logging(settings.log_level)
 
-    mcp = create_mcp_server()
+    mcp = create_mcp_server(settings=settings)
     mcp_app = create_mcp_http_app(
         mcp,
-        stateless_http=settings.mcp_stateless_http if settings is not None else True,
+        stateless_http=(
+            settings.mcp_stateless_http
+            if settings is not None
+            else mcp.settings.stateless_http
+        ),
+        settings=settings,
     )
 
     @asynccontextmanager
@@ -53,9 +62,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             channel=active_settings.ir_cache_channel,
             poll_interval_sec=active_settings.ir_cache_poll_interval_sec,
         )
-        compute_executor = ComputeExecutor(max_workers=active_settings.cpu_threadpool_workers)
+        compute_executor = ComputeExecutor(
+            max_workers=active_settings.cpu_threadpool_workers
+        )
 
         app_instance.state.settings = active_settings
+        mcp_app.settings = active_settings
         app_instance.state.meta_db = meta_db
         app_instance.state.ir_cache = ir_cache
         app_instance.state.compute_executor = compute_executor
@@ -73,6 +85,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application = FastAPI(
         title=settings.app_name if settings is not None else "semantic-layer",
         lifespan=lifespan,
+    )
+    application.add_middleware(
+        SqlRedactionMiddleware,
+        settings=settings,
+        rest_only=True,
     )
     application.include_router(build_health_router())
     application.include_router(agent_router)

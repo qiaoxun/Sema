@@ -3,11 +3,19 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
-from mcp.server.mcpserver import MCPServer
+from mcp.server.fastmcp import FastMCP
+from pydantic import SecretStr
 
 from semantic_layer.api.mcp_server import create_mcp_server
+from semantic_layer.auth.context import (
+    CallerContext,
+    context_from_pinned_identity,
+    verify_jwt_token,
+)
+from semantic_layer.config import Settings
 
 StdioMode = Literal["proxy", "local"]
 
@@ -23,16 +31,7 @@ class StdioConfig:
     user_id: str | None = None
     roles: tuple[str, ...] = ()
     org_scopes: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class CallerContext:
-    """Process-pinned caller identity bound at startup in local stdio mode."""
-
-    tenant_id: str
-    user_id: str
-    roles: tuple[str, ...] = ()
-    org_scopes: tuple[str, ...] = ()
+    allow_insecure_http: bool = False
 
 
 def _parse_csv_env(value: str | None) -> tuple[str, ...]:
@@ -48,38 +47,96 @@ def _require_env(name: str, mode: StdioMode) -> str:
     return value
 
 
+def _allow_insecure_http() -> bool:
+    return os.getenv("SL_STDIO_ALLOW_INSECURE_HTTP", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
+def _validate_server_url(value: str, *, allow_insecure_http: bool) -> str:
+    server_url = value.rstrip("/")
+    parsed = urlparse(server_url)
+    if parsed.scheme != "https" and not (allow_insecure_http and parsed.scheme == "http"):
+        raise ValueError("SL_SERVER_URL must use HTTPS")
+    if not parsed.netloc:
+        raise ValueError("SL_SERVER_URL must include a host")
+    return server_url
+
+
 def load_stdio_config(mode: StdioMode = "proxy") -> StdioConfig:
     """Load and validate stdio MCP configuration from process environment variables."""
     if mode == "proxy":
-        server_url = _require_env("SL_SERVER_URL", mode).rstrip("/")
-        auth_token = _require_env("SL_AUTH_TOKEN", mode)
-        return StdioConfig(mode="proxy", server_url=server_url, auth_token=auth_token)
+        auth_token = os.getenv("SL_STDIO_AUTH_JWT", "").strip()
+        if not auth_token:
+            return _load_pinned_config(mode)
+        server_url = _validate_server_url(
+            _require_env("SL_SERVER_URL", mode),
+            allow_insecure_http=_allow_insecure_http(),
+        )
+        return StdioConfig(
+            mode="proxy",
+            server_url=server_url,
+            auth_token=auth_token,
+            allow_insecure_http=_allow_insecure_http(),
+        )
 
     if mode == "local":
-        tenant_id = _require_env("SL_STDIO_TENANT_ID", mode)
-        user_id = _require_env("SL_STDIO_USER_ID", mode)
-        roles = _parse_csv_env(os.getenv("SL_STDIO_ROLES"))
-        org_scopes = _parse_csv_env(os.getenv("SL_STDIO_ORG_SCOPES"))
-        return StdioConfig(
-            mode="local",
-            tenant_id=tenant_id,
-            user_id=user_id,
-            roles=roles,
-            org_scopes=org_scopes,
-        )
+        auth_token = os.getenv("SL_STDIO_AUTH_JWT", "").strip()
+        if auth_token:
+            return StdioConfig(mode="local", auth_token=auth_token)
+        return _load_pinned_config(mode)
 
     raise ValueError(f"Unsupported stdio mode: {mode}")
 
 
-def build_local_caller_context(config: StdioConfig) -> CallerContext:
+def _load_pinned_config(mode: StdioMode) -> StdioConfig:
+    tenant_id = _require_env("SL_STDIO_TENANT_ID", mode)
+    user_id = _require_env("SL_STDIO_USER_ID", mode)
+    roles = _parse_csv_env(os.getenv("SL_STDIO_ROLES"))
+    org_scopes = _parse_csv_env(os.getenv("SL_STDIO_ORG_SCOPES"))
+    return StdioConfig(
+        mode="local",
+        tenant_id=tenant_id,
+        user_id=user_id,
+        roles=roles,
+        org_scopes=org_scopes,
+    )
+
+
+def _stdio_auth_settings() -> Settings:
+    """Load only authentication settings for local stdio mode."""
+    raw_algorithms = os.getenv("SL_JWT_ALGORITHMS", "HS256")
+    algorithms = tuple(item.strip() for item in raw_algorithms.split(",") if item.strip())
+    jwt_secret = os.getenv("SL_JWT_SECRET", "").strip()
+    return Settings(
+        meta_db_dsn="stdio-unused",
+        master_key="stdio-unused",
+        jwt_secret=SecretStr(jwt_secret) if jwt_secret else None,
+        jwt_public_key=os.getenv("SL_JWT_PUBLIC_KEY") or None,
+        jwt_algorithms=algorithms,
+        jwt_issuer=os.getenv("SL_JWT_ISSUER") or None,
+        jwt_audience=os.getenv("SL_JWT_AUDIENCE") or None,
+        unbounded_scan_roles=_parse_csv_env(os.getenv("SL_UNBOUNDED_SCAN_ROLES")),
+        hide_sql_roles=_parse_csv_env(os.getenv("SL_HIDE_SQL_ROLES")),
+        _env_file=None,
+    )
+
+
+def build_local_caller_context(
+    config: StdioConfig, settings: Settings | None = None
+) -> CallerContext:
     """Build the immutable process-pinned CallerContext for local stdio mode."""
+    auth_settings = settings if settings is not None else _stdio_auth_settings()
+    if config.auth_token:
+        return verify_jwt_token(config.auth_token, auth_settings)
     if not config.tenant_id or not config.user_id:
         raise ValueError("Local stdio mode requires tenant_id and user_id")
-    return CallerContext(
-        tenant_id=config.tenant_id,
-        user_id=config.user_id,
-        roles=config.roles,
-        org_scopes=config.org_scopes,
+    return context_from_pinned_identity(
+        config.tenant_id,
+        config.user_id,
+        config.roles,
+        config.org_scopes,
+        auth_settings,
     )
 
 
@@ -91,6 +148,10 @@ async def _forward_tool_call(
 ) -> dict[str, Any]:
     if not config.server_url or not config.auth_token:
         raise ValueError("Proxy stdio mode requires server_url and auth_token")
+    _validate_server_url(
+        config.server_url,
+        allow_insecure_http=config.allow_insecure_http,
+    )
 
     url = f"{config.server_url.rstrip('/')}/api/v1/agent/tools/{tool_name}"
     headers = {"Authorization": f"Bearer {config.auth_token}"}
@@ -109,12 +170,13 @@ async def _forward_tool_call(
 def create_proxy_mcp_server(
     config: StdioConfig,
     transport: httpx.AsyncBaseTransport | None = None,
-) -> MCPServer:
+) -> FastMCP:
     """Create a proxy MCP server forwarding the five PRD tools over HTTPS with Bearer auth."""
     if not config.server_url or not config.auth_token:
         raise ValueError("Proxy stdio mode requires server_url and auth_token")
+    _validate_server_url(config.server_url, allow_insecure_http=config.allow_insecure_http)
 
-    mcp = MCPServer("semantic-layer")
+    mcp = FastMCP("semantic-layer")
 
     @mcp.tool()
     async def search_semantic_assets(
@@ -200,14 +262,17 @@ def create_proxy_mcp_server(
 def create_stdio_mcp_server(
     config: StdioConfig,
     transport: httpx.AsyncBaseTransport | None = None,
-) -> MCPServer:
+    settings: Settings | None = None,
+) -> FastMCP:
     """Create the MCP server configured for either remote HTTPS proxy or local dev mode."""
     if config.mode == "proxy":
         return create_proxy_mcp_server(config, transport=transport)
 
     if config.mode == "local":
-        _ = build_local_caller_context(config)
-        return create_mcp_server()
+        caller_context = build_local_caller_context(config, settings)
+        if settings is None:
+            return create_mcp_server(caller_context=caller_context)
+        return create_mcp_server(caller_context=caller_context, settings=settings)
 
     raise ValueError(f"Unsupported stdio mode: {config.mode}")
 

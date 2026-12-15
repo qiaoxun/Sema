@@ -67,7 +67,7 @@ def test_app_metrics_and_routers_mounted() -> None:
     assert health_resp.json() == {"status": "ok"}
 
     agent_ping = client.get("/api/v1/agent/ping")
-    assert agent_ping.status_code == 200
+    assert agent_ping.status_code == 401
 
     admin_ping = client.get("/api/v1/admin/ping")
-    assert admin_ping.status_code == 200
+    assert admin_ping.status_code == 401

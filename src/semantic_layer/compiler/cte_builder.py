@@ -123,6 +123,7 @@ class GrainSubPlan:
     leaf_metrics: list[CompiledLeafMetric] = field(default_factory=list)
     dim_expressions: dict[str, exp.Expression | None] = field(default_factory=dict)
     where_predicates: list[exp.Expression] = field(default_factory=list)
+    partition_predicates: list[exp.Expression] = field(default_factory=list)
     join_rls_predicates: dict[str, list[exp.Expression]] = field(default_factory=dict)
     cte_name: str = ""
     is_broadcast_coarse: bool = False

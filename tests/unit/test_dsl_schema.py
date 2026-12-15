@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from pydantic import ValidationError
 
@@ -11,7 +13,11 @@ from semantic_layer.domain.dsl_schema import (
     SemanticQueryDSL,
     TimeDimensionDSL,
 )
-from semantic_layer.domain.dsl_validator import DSLValidator, ValidatedDSL
+from semantic_layer.domain.dsl_validator import (
+    DSLValidator,
+    ValidatedDSL,
+    _parse_temporal_literal,
+)
 from semantic_layer.domain.ir import DomainIR, build_domain_ir
 from semantic_layer.domain.yaml_schema import DomainBundle
 
@@ -166,6 +172,13 @@ def _build_test_domain_ir() -> DomainIR:
         }
     )
     return build_domain_ir(sales_bundle, imported_irs={"core_crm": crm_ir})
+
+
+def test_date_literal_for_datetime_is_utc_aware() -> None:
+    parsed = _parse_temporal_literal("2026-01-01", "datetime", "created_at")
+
+    assert parsed == datetime(2026, 1, 1, tzinfo=UTC)
+    assert parsed.tzinfo is UTC
 
 
 def test_semantic_query_dsl_schema_constraints_and_defaults() -> None:

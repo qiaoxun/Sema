@@ -244,6 +244,7 @@ class DomainIR:
     datasource: str
     timezone: str = "UTC"
     display_name: str | None = None
+    allowed_tenants: tuple[str, ...] = ()
     imports: dict[str, str] = field(default_factory=dict)
     entities: dict[str, EntityIR] = field(default_factory=dict)
     imported_entities: dict[str, EntityIR] = field(default_factory=dict)
@@ -326,6 +327,7 @@ class DomainIR:
             "datasource": self.datasource,
             "timezone": self.timezone,
             "display_name": self.display_name,
+            "allowed_tenants": list(self.allowed_tenants),
             "imports": dict(self.imports),
             "entities": {k: v.to_dict() for k, v in self.entities.items()},
             "imported_entities": {
@@ -347,6 +349,7 @@ class DomainIR:
             datasource=str(data["datasource"]),
             timezone=str(data.get("timezone", "UTC")),
             display_name=data.get("display_name"),
+            allowed_tenants=tuple(str(t) for t in data.get("allowed_tenants", ())),
             imports={str(k): str(v) for k, v in data.get("imports", {}).items()},
             entities={
                 str(k): EntityIR.from_dict(v)
@@ -507,6 +510,7 @@ def build_domain_ir(
         datasource=bundle.datasource,
         timezone=bundle.timezone,
         display_name=bundle.display_name,
+        allowed_tenants=tuple(bundle.allowed_tenants),
         imports=imports,
         entities=entities,
         imported_entities=imported_entities,

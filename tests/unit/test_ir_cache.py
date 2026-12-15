@@ -2,7 +2,20 @@ from dataclasses import dataclass
 
 import pytest
 
-from semantic_layer.storage.ir_cache import DomainIRCache, DomainSnapshot
+from semantic_layer.storage.ir_cache import (
+    DomainIRCache,
+    DomainSnapshot,
+    _safe_error_context,
+)
+
+
+def test_safe_error_context_does_not_include_exception_message() -> None:
+    secret = "postgresql://user:password@example.test/db"
+
+    context = _safe_error_context(RuntimeError(secret))
+
+    assert context == {"error_type": "RuntimeError"}
+    assert secret not in str(context)
 
 
 @dataclass

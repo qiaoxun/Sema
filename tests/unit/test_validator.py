@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from pathlib import Path
 
+import semantic_layer.domain.validator as validator_module
 from semantic_layer.domain.ir import DomainIR, build_domain_ir
 from semantic_layer.domain.validator import (
     StaticModelValidator,
@@ -384,6 +385,31 @@ def test_val_004_physical_column_existence_error_and_warn(tmp_path: Path) -> Non
     warns = [i for i in warn_res.issues if i.rule_id == "VAL-004" and i.severity == "WARN"]
     assert len(warns) >= 1
     assert warns[0].line == _line_of(yaml_text, "table: dwd.orders")
+
+
+def test_virtual_view_validation_receives_requested_dialect(monkeypatch) -> None:
+    captured: dict[str, str] = {}
+
+    def fake_validate(sql: str, *, dialect: str, required_rls_columns: Collection[str]):
+        captured["dialect"] = dialect
+        return object()
+
+    monkeypatch.setattr(validator_module, "validate_virtual_view_sql", fake_validate)
+    bundle = DomainBundle.model_validate({
+        "version": "1.0",
+        "domain": "sales",
+        "datasource": "prod_doris",
+        "entities": [{
+            "name": "orders",
+            "physical_source": {"virtual_view": "SELECT id FROM orders"},
+            "primary_key": "id",
+            "dimensions": [{"name": "id", "column": "id", "type": "string"}],
+        }],
+    })
+
+    result = StaticModelValidator().validate(bundle, dialect="doris")
+    assert result.valid is True
+    assert captured == {"dialect": "doris"}
 
 
 def test_val_005_unsafe_virtual_view(tmp_path: Path) -> None:

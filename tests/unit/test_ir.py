@@ -66,6 +66,7 @@ def _make_sales_bundle() -> DomainBundle:
             "display_name": "Sales Analytics",
             "datasource": "prod_doris",
             "timezone": "Asia/Shanghai",
+            "allowed_tenants": ["tenant-a", "tenant-b"],
             "imports": [{"domain": "core_crm", "alias": "crm"}],
             "entities": [
                 {
@@ -299,6 +300,7 @@ def test_domain_ir_strict_rfc8259_json_round_trip() -> None:
     sales_ir = build_domain_ir(_make_sales_bundle(), imported_irs={"core_crm": crm_ir})
 
     payload = sales_ir.to_dict()
+    assert payload["allowed_tenants"] == ["tenant-a", "tenant-b"]
     encoded_edges = [e for e in payload["edges"] if e["cardinality"] == "many_to_many"]
     assert len(encoded_edges) == 2
     assert all(e["weight"] == "inf" for e in encoded_edges)

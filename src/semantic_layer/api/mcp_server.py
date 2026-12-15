@@ -1,13 +1,366 @@
+import json
+import re
 from typing import Any
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette import status
 from starlette.applications import Starlette
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from semantic_layer.auth.context import (
+    AuthError,
+    CallerContext,
+    caller_context_scope,
+    extract_caller_context,
+    get_current_caller,
+    require_authenticated,
+    reset_current_caller,
+    set_current_caller,
+)
+from semantic_layer.config import (
+    Settings,
+    resolve_mcp_stateless_http,
+    resolve_mcp_transport_settings,
+)
+
+_SQL_RESPONSE_KEYS = frozenset(
+    {"sql", "compiled_sql", "lineage_sql", "query_sql", "sql_preview"}
+)
+_SQL_ERROR_KEYS = frozenset({"message", "detail", "error"})
+_SQL_STATEMENT = re.compile(
+    r"\b(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|SET|KILL|CREATE|ALTER|DROP|"
+    r"TRUNCATE|GRANT|REVOKE|CALL|EXPLAIN|SHOW|DESCRIBE|USE|BEGIN|COMMIT|"
+    r"ROLLBACK|VACUUM|ANALYZE)\b",
+    re.IGNORECASE,
+)
+_SQL_SYNTAX = re.compile(
+    r"(?:\s|^)(?:FROM|INTO|TABLE|DATABASE|SCHEMA|VIEW|INDEX|QUERY|TIMEOUT|"
+    r"BACKEND|WHERE|JOIN|SET|VALUES|USING|ON|TO|AS|OR|AND|\(|;)",
+    re.IGNORECASE,
+)
 
 
-def create_mcp_server() -> MCPServer:
-    """Create the MCP server and register the five PRD semantic tools."""
-    mcp = MCPServer("semantic-layer")
+def _looks_like_sql(value: str) -> bool:
+    """Require SQL syntax in addition to a keyword to avoid redacting prose."""
+    return bool(_SQL_STATEMENT.search(value)) and bool(_SQL_SYNTAX.search(value))
+
+
+def redact_sql_response(payload: Any, *, can_view_compiled_sql: bool) -> Any:
+    """Redact SQL-bearing response fields at the MCP/REST serialization boundary."""
+    if can_view_compiled_sql:
+        return payload
+    if isinstance(payload, dict):
+        redacted: dict[Any, Any] = {}
+        for key, value in payload.items():
+            key_name = str(key).lower()
+            if key_name in _SQL_RESPONSE_KEYS or key_name.endswith("_sql") or (
+                key_name in _SQL_ERROR_KEYS
+                and isinstance(value, str)
+                and _looks_like_sql(value)
+            ):
+                redacted[key] = "[redacted]"
+            else:
+                redacted[key] = redact_sql_response(value, can_view_compiled_sql=False)
+        return redacted
+    if isinstance(payload, list):
+        return [
+            redact_sql_response(item, can_view_compiled_sql=False) for item in payload
+        ]
+    if isinstance(payload, str):
+        if _looks_like_sql(payload):
+            return "[redacted]"
+        try:
+            nested = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            return payload
+        if isinstance(nested, (dict, list)):
+            return json.dumps(
+                redact_sql_response(nested, can_view_compiled_sql=False),
+                separators=(",", ":"),
+            )
+    return payload
+
+
+def _redact_serialized_body(body: bytes, content_type: bytes) -> bytes:
+    if content_type.startswith(b"application/json"):
+        content = redact_sql_response(json.loads(body), can_view_compiled_sql=False)
+        return json.dumps(content, separators=(",", ":")).encode()
+    if content_type.startswith(b"text/event-stream"):
+        lines = body.splitlines(keepends=True)
+        redacted_lines: list[bytes] = []
+        for line in lines:
+            if line.startswith(b"data:"):
+                prefix, raw_data = line.split(b":", 1)
+                newline = (
+                    b"\r\n"
+                    if line.endswith(b"\r\n")
+                    else b"\n" if line.endswith(b"\n") else b""
+                )
+                try:
+                    content = redact_sql_response(
+                        json.loads(raw_data.strip()), can_view_compiled_sql=False
+                    )
+                    line = prefix + b": " + json.dumps(
+                        content, separators=(",", ":")
+                    ).encode() + newline
+                except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                    pass
+            redacted_lines.append(line)
+        return b"".join(redacted_lines)
+    return body
+
+
+def _split_sse_events(buffer: bytes) -> tuple[list[bytes], bytes]:
+    """Return complete SSE events and retain an incomplete trailing event."""
+    events: list[bytes] = []
+    start = 0
+    while start < len(buffer):
+        newline = buffer.find(b"\n\n", start)
+        crlf_newline = buffer.find(b"\r\n\r\n", start)
+        positions = [position for position in (newline, crlf_newline) if position >= 0]
+        if not positions:
+            break
+        end = min(positions)
+        delimiter_length = 4 if buffer[end : end + 4] == b"\r\n\r\n" else 2
+        events.append(buffer[start : end + delimiter_length])
+        start = end + delimiter_length
+    return events, buffer[start:]
+
+
+class SqlRedactionMiddleware:
+    """Redact SQL only at an HTTP response boundary after authentication."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        settings: Settings | None = None,
+        mcp_only: bool = False,
+        rest_only: bool = False,
+    ) -> None:
+        self.app = app
+        self.settings = settings
+        self.mcp_only = mcp_only
+        self.rest_only = rest_only
+
+    @staticmethod
+    def _is_mcp_boundary(scope: Scope) -> bool:
+        state = scope.get("state")
+        return isinstance(state, dict) and state.get("semantic_layer_mcp_boundary") is True
+
+    def _caller(self, scope: Scope, receive: Receive) -> CallerContext | None:
+        from starlette.requests import Request
+
+        caller = get_current_caller()
+        if caller is not None:
+            return caller
+        request = Request(scope, receive=receive)
+        app = scope.get("app")
+        state = getattr(app, "state", None)
+        settings = self.settings or getattr(state, "settings", None)
+        if settings is None:
+            return None
+        try:
+            return extract_caller_context(request, settings)
+        except AuthError:
+            return None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        is_mcp = self._is_mcp_boundary(scope)
+        is_mcp_path = scope.get("path", "").startswith("/mcp")
+        if (
+            scope.get("type") != "http"
+            or (self.mcp_only and not is_mcp)
+            or (not self.mcp_only and is_mcp)
+            or (self.rest_only and is_mcp_path)
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        body_parts: list[bytes] = []
+        sse_buffer = b""
+        content_type = b""
+        caller_context: CallerContext | None = None
+        event_stream = False
+        passthrough = False
+
+        async def capture(message: dict[str, Any]) -> None:
+            nonlocal caller_context, content_type, event_stream, passthrough, sse_buffer
+            if message["type"] == "http.response.start":
+                caller_context = self._caller(scope, receive)
+                headers = {
+                    key.lower(): value for key, value in message.get("headers", [])
+                }
+                content_type = headers.get(b"content-type", b"")
+                event_stream = content_type.startswith(b"text/event-stream")
+                supported_content = content_type.startswith(
+                    (b"application/json", b"text/event-stream")
+                )
+                passthrough = (
+                    caller_context is not None and caller_context.can_view_compiled_sql
+                ) or not supported_content
+                if passthrough:
+                    await send(message)
+                    return
+                headers = [
+                    (key, value)
+                    for key, value in message.get("headers", [])
+                    if key.lower() != b"content-length"
+                ]
+                await send({**message, "headers": headers})
+                return
+            elif message["type"] == "http.response.body":
+                if passthrough:
+                    await send(message)
+                    return
+                if event_stream:
+                    sse_buffer += message.get("body", b"")
+                    events, sse_buffer = _split_sse_events(sse_buffer)
+                    if not message.get("more_body", False) and sse_buffer:
+                        events.append(sse_buffer)
+                        sse_buffer = b""
+                    redacted = b"".join(
+                        _redact_serialized_body(event, content_type) for event in events
+                    )
+                    if redacted or not message.get("more_body", False):
+                        await send(
+                            {
+                                **message,
+                                "body": redacted,
+                            }
+                        )
+                    return
+                body_parts.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    body = b"".join(body_parts)
+                    try:
+                        body = _redact_serialized_body(body, content_type)
+                    except (
+                        UnicodeDecodeError,
+                        json.JSONDecodeError,
+                        TypeError,
+                        ValueError,
+                    ):
+                        pass
+                    await send({"type": "http.response.body", "body": body})
+                return
+            await send(message)
+
+        await self.app(scope, receive, capture)
+
+
+class _McpBoundaryMiddleware:
+    """Mark the MCP transport before a mounted app rewrites its child path."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        state = dict(scope.get("state", {}))
+        state["semantic_layer_mcp_boundary"] = True
+        await self.app({**scope, "state": state}, receive, send)
+
+
+class _AuthContextMiddleware:
+    """Authenticate each MCP HTTP request and expose its caller to tool handlers."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        settings: Settings | None,
+        caller_context: CallerContext | None = None,
+    ) -> None:
+        self.app = app
+        self.settings = settings
+        self.caller_context = caller_context
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        from starlette.requests import Request
+
+        # Starlette mounts pass an empty child path for an exact mount such as
+        # `/mcp`; normalize it before the transport sees it so `/mcp` and
+        # `/mcp/` use the same endpoint without redirecting first.
+        app_scope = {
+            **scope,
+            "path": "/" if scope.get("path") in {"", "/"} else scope["path"],
+        }
+        request = Request(scope, receive=receive)
+        try:
+            if self.caller_context is not None:
+                context = self.caller_context
+            else:
+                configured_settings = self.settings
+                if configured_settings is None:
+                    app_state = getattr(request.app, "state", None)
+                    configured_settings = getattr(app_state, "settings", None)
+                if configured_settings is None:
+                    authorization = request.headers.get("Authorization", "")
+                    has_hmac_headers = any(
+                        request.headers.get(name)
+                        for name in (
+                            "X-SL-Auth-Context",
+                            "X-SL-Signature",
+                            "X-SL-Timestamp",
+                        )
+                    )
+                    if (
+                        not authorization.lower().startswith("bearer ")
+                        and not has_hmac_headers
+                    ):
+                        raise AuthError("Authentication required")
+                    raise AuthError(
+                        "Authentication is not configured",
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+                context = extract_caller_context(request, configured_settings)
+        except AuthError as exc:
+            from starlette.responses import JSONResponse
+
+            await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(
+                scope, receive, send
+            )
+            return
+        token = set_current_caller(context)
+        try:
+            await self.app(app_scope, receive, send)
+        finally:
+            reset_current_caller(token)
+
+
+def _transport_security(settings: Settings | None) -> TransportSecuritySettings:
+    """Resolve transport security before FastMCP builds its HTTP application."""
+    if settings is None:
+        allowed_hosts, allowed_origins = resolve_mcp_transport_settings()
+    else:
+        allowed_hosts = settings.mcp_allowed_hosts
+        allowed_origins = settings.mcp_allowed_origins
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
+
+def create_mcp_server(
+    caller_context: CallerContext | None = None,
+    *,
+    settings: Settings | None = None,
+) -> FastMCP:
+    """Create the MCP server with transport security resolved before app creation."""
+    if settings is None:
+        stateless_http = resolve_mcp_stateless_http()
+    else:
+        stateless_http = settings.mcp_stateless_http
+    mcp = FastMCP(
+        "semantic-layer",
+        streamable_http_path="/",
+        stateless_http=stateless_http,
+        transport_security=_transport_security(settings),
+    )
 
     @mcp.tool()
     async def search_semantic_assets(
@@ -17,7 +370,9 @@ def create_mcp_server() -> MCPServer:
         top_k: int = 5,
     ) -> dict[str, Any]:
         """Hybrid vector + BM25 search over semantic entities, metrics, glossary, and verified queries."""
-        raise NotImplementedError("Wired in Spec 05 retrieval service")
+        with caller_context_scope(caller_context):
+            require_authenticated()
+            raise NotImplementedError("Wired in Spec 05 retrieval service")
 
     @mcp.tool()
     async def get_model_details(
@@ -26,7 +381,9 @@ def create_mcp_server() -> MCPServer:
         domain: str | None = None,
     ) -> dict[str, Any]:
         """Retrieve detailed entity dimensions, role-qualified relationships, metrics, and caveats."""
-        raise NotImplementedError("Wired in Spec 05 metadata service")
+        with caller_context_scope(caller_context):
+            require_authenticated()
+            raise NotImplementedError("Wired in Spec 05 metadata service")
 
     @mcp.tool()
     async def lookup_dimension_values(
@@ -36,25 +393,42 @@ def create_mcp_server() -> MCPServer:
         limit: int = 10,
     ) -> dict[str, Any]:
         """Resolve spoken dimension aliases to physical warehouse codes."""
-        raise NotImplementedError("Wired in Spec 05 enum lookup service")
+        with caller_context_scope(caller_context):
+            require_authenticated()
+            raise NotImplementedError("Wired in Spec 05 enum lookup service")
 
     @mcp.tool()
     async def execute_semantic_query(dsl: dict[str, Any]) -> dict[str, Any]:
         """Compile and execute a deterministic Semantic Query DSL request."""
-        raise NotImplementedError("Wired in Spec 03/04 compiler & execution engine")
+        with caller_context_scope(caller_context):
+            require_authenticated()
+            raise NotImplementedError("Wired in Spec 03/04 compiler & execution engine")
 
     @mcp.tool()
     async def explain_query_lineage(query_id: str) -> dict[str, Any]:
         """Return physical tables, formulas, applied filters, and SQL for a past query_id (P1)."""
-        raise NotImplementedError("P1 lineage endpoint")
+        with caller_context_scope(caller_context):
+            require_authenticated()
+            raise NotImplementedError("P1 lineage endpoint")
 
     return mcp
 
 
-def create_mcp_http_app(mcp: MCPServer, stateless_http: bool = True) -> Starlette:
-    """Build the Streamable HTTP ASGI sub-app and initialize mcp.session_manager."""
-    return mcp.streamable_http_app(
-        streamable_http_path="/",
-        stateless_http=stateless_http,
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-    )
+def create_mcp_http_app(
+    mcp: FastMCP,
+    stateless_http: bool = True,
+    *,
+    settings: Settings | None = None,
+    caller_context: CallerContext | None = None,
+) -> Starlette:
+    """Build Streamable HTTP and bind request or pinned caller context."""
+    # FastMCP reads these settings while constructing the transport app. Apply
+    # explicit settings here before that construction for callers using the
+    # lower-level factory directly.
+    mcp.settings.transport_security = _transport_security(settings)
+    mcp.settings.stateless_http = stateless_http
+    app = mcp.streamable_http_app()
+    authenticated_app = _AuthContextMiddleware(app, settings, caller_context)
+    return _McpBoundaryMiddleware(
+        SqlRedactionMiddleware(authenticated_app, settings=settings, mcp_only=True)
+    )  # type: ignore[return-value]

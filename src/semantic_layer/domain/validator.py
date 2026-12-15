@@ -12,6 +12,8 @@ from pydantic import ValidationError
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+from semantic_layer.compiler.ast_guard import validate_virtual_view_sql
+from semantic_layer.compiler.dialect import DialectName
 from semantic_layer.domain.dsl_schema import DSLValidationError, SemanticQueryDSL
 from semantic_layer.domain.dsl_validator import DSLValidator, ValidatedDSL
 from semantic_layer.domain.ir import (
@@ -63,50 +65,6 @@ _SCALAR_WHITELIST_FUNCTIONS = frozenset(
 )
 _ALLOWED_METRIC_FUNCTIONS = _AGGREGATE_FUNC_NAMES | _SCALAR_WHITELIST_FUNCTIONS
 
-_FORBIDDEN_VIEW_NODES = (
-    exp.Alter,
-    exp.Command,
-    exp.Commit,
-    exp.Create,
-    exp.Delete,
-    exp.Drop,
-    exp.Grant,
-    exp.Insert,
-    exp.Into,
-    exp.LoadData,
-    exp.Merge,
-    exp.Revoke,
-    exp.Rollback,
-    exp.Update,
-)
-_FORBIDDEN_UDFS = frozenset(
-    {
-        "benchmark",
-        "curl",
-        "dblink",
-        "dblink_exec",
-        "eval",
-        "exec",
-        "execute",
-        "extractvalue",
-        "http_get",
-        "http_post",
-        "into_outfile",
-        "lo_export",
-        "lo_import",
-        "load_file",
-        "pg_cancel_backend",
-        "pg_ls_dir",
-        "pg_read_file",
-        "pg_sleep",
-        "pg_terminate_backend",
-        "sleep",
-        "sys_exec",
-        "system",
-        "updatexml",
-        "xp_cmdshell",
-    }
-)
 _SUBQUERY_NODES = (exp.Select, exp.Subquery, exp.Union, exp.With, exp.Exists, exp.Intersect, exp.Except)
 _SAFE_CARDINALITIES = frozenset({"one_to_one", "many_to_one"})
 _COMPOSITE_ALLOWED_FUNC_TYPES = (exp.Case, exp.If, exp.Coalesce, exp.Nullif)
@@ -122,7 +80,6 @@ _COMPOSITE_ALLOWED_NODE_TYPES = (
     exp.Mul,
     exp.Div,
     exp.Neg,
-    exp.Pos,
     exp.Case,
     exp.If,
     exp.Coalesce,
@@ -214,6 +171,7 @@ class _ValidationContext:
     metrics_by_name: dict[str, tuple[int, MetricDef]]
     crawled_columns: dict[str, set[str] | None] = field(default_factory=dict)
     issues: list[ValidationIssue] = field(default_factory=list)
+    dialect: DialectName = "postgresql"
 
     def add_issue(
         self,
@@ -591,7 +549,14 @@ def _validate_entities(ctx: _ValidationContext) -> None:
 
         # VAL-005: virtual_view AST read-only check
         if phys is not None and phys.virtual_view is not None:
-            _validate_virtual_view(ctx, e_idx, entity, phys.virtual_view)
+            _validate_virtual_view(
+                ctx,
+                e_idx,
+                entity,
+                phys.virtual_view,
+                required_rls_columns={policy.column for policy in entity.rls_policies},
+                dialect=ctx.dialect,
+            )
 
         # VAL-010: partition & RLS validity
         _validate_partition_and_rls(ctx, e_idx, entity, crawled)
@@ -602,64 +567,26 @@ def _validate_virtual_view(
     e_idx: int,
     entity: EntityDef,
     view_sql: str,
+    *,
+    required_rls_columns: Collection[str] = (),
+    dialect: DialectName = "postgresql",
 ) -> None:
     path: PathKey = ("entities", e_idx, "physical_source", "virtual_view")
     try:
-        statements = [stmt for stmt in sqlglot.parse(view_sql) if stmt is not None]
-    except ParseError as exc:
+        validate_virtual_view_sql(
+            view_sql,
+            dialect=dialect,
+            required_rls_columns=required_rls_columns,
+        )
+    except DSLValidationError as exc:
         ctx.add_issue(
-            "VAL-005",
+            "VAL-010" if exc.error.details.get("violation") == "rls_projection" else "VAL-005",
             "ERROR",
-            f"Entity '{entity.name}' virtual_view failed SQL parsing: {exc}",
+            f"Entity '{entity.name}' virtual_view validation failed: {exc.error.message}",
             path,
             asset_id=entity.name,
+            remediation=exc.error.suggested_fix or None,
         )
-        return
-
-    if len(statements) != 1:
-        ctx.add_issue(
-            "VAL-005",
-            "ERROR",
-            f"Entity '{entity.name}' virtual_view must contain exactly one SQL statement.",
-            path,
-            asset_id=entity.name,
-        )
-        return
-
-    root = statements[0]
-    while isinstance(root, exp.Subquery):
-        root = root.this
-    if not isinstance(root, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
-        ctx.add_issue(
-            "VAL-005",
-            "ERROR",
-            f"Entity '{entity.name}' virtual_view must be a read-only SELECT or WITH ... SELECT query.",
-            path,
-            asset_id=entity.name,
-        )
-        return
-
-    for node in root.walk():
-        if isinstance(node, _FORBIDDEN_VIEW_NODES):
-            ctx.add_issue(
-                "VAL-005",
-                "ERROR",
-                f"Entity '{entity.name}' virtual_view contains forbidden SQL node '{type(node).__name__}'.",
-                path,
-                asset_id=entity.name,
-            )
-            return
-        if isinstance(node, (exp.Anonymous, exp.Func)):
-            fname = _func_name(node).lower()
-            if fname in _FORBIDDEN_UDFS:
-                ctx.add_issue(
-                    "VAL-005",
-                    "ERROR",
-                    f"Entity '{entity.name}' virtual_view calls forbidden function '{fname}'.",
-                    path,
-                    asset_id=entity.name,
-                )
-                return
 
 
 def _validate_partition_and_rls(
@@ -1871,6 +1798,7 @@ class StaticModelValidator:
         loaded: LoadedYAMLBundle | DomainBundle,
         schema_provider: SchemaSnapshotProvider | None = None,
         import_provider: ImportedDomainProvider | Mapping[str, DomainIR] | None = None,
+        dialect: DialectName | None = None,
     ) -> ValidationResult:
         """Validate a LoadedYAMLBundle (or DomainBundle) against VAL-001..VAL-012."""
         wrapped = _wrap_loaded(loaded)
@@ -1889,6 +1817,7 @@ class StaticModelValidator:
             entities_by_name={e.name: (idx, e) for idx, e in enumerate(bundle.entities)},
             metrics_by_name={m.name: (idx, m) for idx, m in enumerate(bundle.metrics)},
             issues=issues,
+            dialect=dialect or "postgresql",
         )
 
         _validate_entities(ctx)
