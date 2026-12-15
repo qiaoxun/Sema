@@ -1,9 +1,45 @@
+import json
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
+from semantic_layer.domain.validator import (
+    StaticModelValidator,
+    ValidationIssue,
+    ValidationResult,
+)
+from semantic_layer.domain.yaml_loader import (
+    YAMLSyntaxValidationError,
+    load_yaml_bundle,
+)
+
 app = typer.Typer(name="semanticctl", help="SemanticLayer GitOps & admin CLI")
+
+
+def _format_issue_location(issue: ValidationIssue) -> str:
+    if issue.file_path and issue.line is not None:
+        return f"{issue.file_path}:{issue.line}"
+    if issue.file_path:
+        return issue.file_path
+    if issue.line is not None:
+        return f"line {issue.line}"
+    return "<unknown>"
+
+
+def _run_validation(path: Path) -> ValidationResult:
+    try:
+        loaded = load_yaml_bundle(path)
+    except YAMLSyntaxValidationError as exc:
+        issue = ValidationIssue(
+            rule_id="VAL-001",
+            severity="ERROR",
+            message=exc.message,
+            file_path=exc.file_path,
+            line=exc.line,
+        )
+        return ValidationResult(valid=False, issues=[issue])
+    return StaticModelValidator().validate(loaded)
 
 
 @app.command()
@@ -12,9 +48,31 @@ def validate(
         Path,
         typer.Argument(exists=True, help="Domain YAML file or directory"),
     ],
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit JSON output"),
+    ] = False,
 ) -> None:
     """Run FR-203 static model validation."""
-    typer.echo(f"Validating {path} (validator wired in Spec 02)")
+    result = _run_validation(path)
+
+    if json_output:
+        typer.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        for issue in result.issues:
+            loc = _format_issue_location(issue)
+            typer.echo(f"[{issue.severity}] {issue.rule_id} ({loc}): {issue.message}")
+        if result.valid:
+            typer.echo(
+                f"Validation passed ({len(result.warnings)} warning(s))"
+            )
+        else:
+            typer.echo(
+                f"Validation failed ({len(result.errors)} error(s), {len(result.warnings)} warning(s))"
+            )
+
+    if not result.valid:
+        raise typer.Exit(code=1)
 
 
 @app.command()
