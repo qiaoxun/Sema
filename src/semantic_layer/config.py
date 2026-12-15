@@ -1,5 +1,8 @@
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+import json
+from typing import Annotated, Any, Self
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -35,5 +38,112 @@ class Settings(BaseSettings):
     embed_circuit_fail_threshold: int = Field(default=5, ge=1)
     embed_circuit_reset_sec: int = Field(default=30, ge=5)
 
+    # Authentication
+    jwt_secret: SecretStr | None = None
+    jwt_public_key: str | None = None
+    jwt_algorithms: tuple[str, ...] = ("HS256",)
+    hmac_secret: SecretStr | None = None
+    hmac_timestamp_skew_sec: float = Field(default=60.0, gt=0)
+    unbounded_scan_roles: Annotated[tuple[str, ...], NoDecode] = ()
+    hide_sql_roles: Annotated[tuple[str, ...], NoDecode] = ()
+    jwt_issuer: str | None = None
+    jwt_audience: str | None = None
+    strict_readonly_check: bool = True
+
+    @field_validator("unbounded_scan_roles", "hide_sql_roles", mode="before")
+    @classmethod
+    def parse_role_list(cls, value: Any) -> tuple[str, ...]:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ()
+            if stripped.startswith("["):
+                try:
+                    value = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("role settings contain invalid JSON") from exc
+            else:
+                value = stripped.split(",")
+        if isinstance(value, (tuple, list)):
+            if any(not isinstance(role, str) for role in value):
+                raise ValueError("role settings must contain only strings")
+            return tuple(role.strip() for role in value if role.strip())
+        raise ValueError("role settings must be comma-separated strings or string lists")
+
+    @model_validator(mode="after")
+    def validate_jwt_configuration(self) -> Self:
+        supported = {
+            "HS256", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
+            "ES256", "ES384", "ES512", "EdDSA",
+        }
+        if not self.jwt_algorithms or any(algorithm not in supported for algorithm in self.jwt_algorithms):
+            raise ValueError("jwt_algorithms must contain only supported JWT algorithms")
+        if len(set(self.jwt_algorithms)) != len(self.jwt_algorithms):
+            raise ValueError("jwt_algorithms must not contain duplicates")
+        secret = self.jwt_secret.get_secret_value() if self.jwt_secret else None
+        public_key = self.jwt_public_key.strip() if self.jwt_public_key else None
+        hmac_secret = self.hmac_secret.get_secret_value() if self.hmac_secret else None
+        if secret is not None and not secret.strip():
+            raise ValueError("jwt_secret must not be empty")
+        if secret is not None and len(secret.encode("utf-8")) < 32:
+            raise ValueError("jwt_secret must contain at least 32 UTF-8 bytes for HS256")
+        if public_key is not None and not public_key:
+            raise ValueError("jwt_public_key must not be empty")
+        if hmac_secret is not None and not hmac_secret.strip():
+            raise ValueError("hmac_secret must not be empty")
+        if hmac_secret is not None and len(hmac_secret.encode("utf-8")) < 32:
+            raise ValueError("hmac_secret must contain at least 32 UTF-8 bytes for HMAC-SHA256")
+        if secret is not None and public_key is not None:
+            raise ValueError("configure only one of jwt_secret or jwt_public_key")
+        if secret is not None and any(algorithm != "HS256" for algorithm in self.jwt_algorithms):
+            raise ValueError("jwt_secret requires HS256")
+        if public_key is not None and any(algorithm == "HS256" for algorithm in self.jwt_algorithms):
+            raise ValueError("jwt_public_key requires asymmetric JWT algorithms")
+        return self
+
     # MCP Transport
     mcp_stateless_http: bool = True
+    mcp_allowed_hosts: list[str] = Field(
+        default_factory=lambda: [
+            "localhost",
+            "localhost:*",
+            "127.0.0.1",
+            "127.0.0.1:*",
+            "[::1]",
+            "[::1]:*",
+        ]
+    )
+    mcp_allowed_origins: list[str] = Field(default_factory=list)
+
+
+class _TransportSettings(BaseSettings):
+    """Load only transport settings without validating application secrets."""
+
+    model_config = SettingsConfigDict(env_prefix="SL_", env_file=".env", extra="ignore")
+
+    mcp_stateless_http: bool = True
+    mcp_allowed_hosts: list[str] = Field(
+        default_factory=lambda: [
+            "localhost",
+            "localhost:*",
+            "127.0.0.1",
+            "127.0.0.1:*",
+            "[::1]",
+            "[::1]:*",
+        ]
+    )
+    mcp_allowed_origins: list[str] = Field(default_factory=list)
+
+
+def resolve_mcp_transport_settings() -> tuple[list[str], list[str]]:
+    """Resolve MCP transport security settings from environment and .env."""
+    transport_settings = _TransportSettings()
+    return (
+        list(transport_settings.mcp_allowed_hosts),
+        list(transport_settings.mcp_allowed_origins),
+    )
+
+
+def resolve_mcp_stateless_http() -> bool:
+    """Resolve the MCP stateless HTTP setting without validating app secrets."""
+    return _TransportSettings().mcp_stateless_http

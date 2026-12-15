@@ -256,6 +256,7 @@ class DomainBundle(_StrictYAMLModel):
     display_name: str | None = None
     datasource: str = Field(min_length=1)
     timezone: str = "UTC"
+    allowed_tenants: list[str] = Field(default_factory=list)
     imports: list[DomainImport] = Field(default_factory=list)
     entities: list[EntityDef] = Field(default_factory=list)
     metrics: list[MetricDef] = Field(default_factory=list)

@@ -7,6 +7,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import sqlglot
 from sqlglot import exp
 
+from semantic_layer.compiler.ast_guard import ASTGuard
 from semantic_layer.compiler.cte_builder import (
     CTEBuilder,
     GrainSubPlan,
@@ -18,6 +19,8 @@ from semantic_layer.compiler.expr_compiler import (
     MetricCompilationPlan,
 )
 from semantic_layer.compiler.join_planner import JoinPathPlanner
+from semantic_layer.compiler.partition_guard import PartitionGuard
+from semantic_layer.compiler.rls_injector import RLSInjector
 from semantic_layer.compiler.time_compiler import (
     TimeInterval,
     build_time_bucket_expr,
@@ -66,6 +69,7 @@ class RLSInjectorProtocol(Protocol):
         domain_ir: DomainIR,
         bind_ctx: BindContext,
         caller_context: Any | None = None,
+        audit_metadata: list[dict[str, str]] | None = None,
     ) -> Sequence[GrainSubPlan] | None: ...
 
 
@@ -105,6 +109,7 @@ class CompiledQuery:
     non_additive_metrics: set[str] = field(default_factory=set)
     applied_filters: list[str] = field(default_factory=list)
     metric_definitions: dict[str, str] = field(default_factory=dict)
+    audit_metadata: list[dict[str, str]] = field(default_factory=list)
     ast: exp.Expression = field(default_factory=exp.Select)
 
 
@@ -265,9 +270,9 @@ class CompilerPipeline:
     ) -> None:
         if max_limit_rows < 1:
             raise ValueError("max_limit_rows must be >= 1")
-        self._rls_injector = rls_injector
-        self._partition_guard = partition_guard
-        self._ast_guard = ast_guard
+        self._rls_injector = rls_injector if rls_injector is not None else RLSInjector()
+        self._partition_guard = partition_guard if partition_guard is not None else PartitionGuard()
+        self._ast_guard = ast_guard if ast_guard is not None else ASTGuard()
         self._max_limit_rows = min(max_limit_rows, _SYSTEM_MAX_LIMIT)
 
     def compile(
@@ -454,6 +459,7 @@ class CompilerPipeline:
             )
 
         bind_ctx = BindContext()
+        audit_metadata: list[dict[str, str]] = []
         applied_filters: list[str] = []
         seen_applied: set[str] = set()
 
@@ -563,6 +569,9 @@ class CompilerPipeline:
             )
             if guarded_plans is not None:
                 grain_plans = list(guarded_plans)
+            for plan in grain_plans:
+                for predicate in plan.partition_predicates:
+                    _record_applied(_render_predicate_lineage(predicate, bind_ctx, dialect))
 
         # Stage 5 hook: scan-level RLS injection
         if self._rls_injector is not None:
@@ -571,6 +580,7 @@ class CompilerPipeline:
                 domain_ir=domain_ir,
                 bind_ctx=bind_ctx,
                 caller_context=caller_context,
+                audit_metadata=audit_metadata,
             )
             if rls_plans is not None:
                 grain_plans = list(rls_plans)
@@ -640,5 +650,6 @@ class CompilerPipeline:
             non_additive_metrics=cte_result.non_additive_metrics,
             applied_filters=cte_result.applied_filters,
             metric_definitions=cte_result.metric_definitions,
+            audit_metadata=audit_metadata,
             ast=final_ast,
         )

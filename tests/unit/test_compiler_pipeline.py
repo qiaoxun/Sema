@@ -36,6 +36,8 @@ def _build_commerce_ir(
     *,
     virtual_order: bool = False,
     virtual_customer: bool = False,
+    allowed_tenants: tuple[str, ...] = (),
+    sales_order_rls_policies: tuple[dict[str, Any], ...] = (),
 ) -> DomainIR:
     customer_source = (
         {
@@ -65,6 +67,7 @@ def _build_commerce_ir(
             "domain": "commerce",
             "datasource": "prod_pg",
             "timezone": "Asia/Shanghai",
+            "allowed_tenants": list(allowed_tenants),
             "entities": [
                 {
                     "name": "region",
@@ -112,6 +115,7 @@ def _build_commerce_ir(
                     "name": "sales_order",
                     "primary_key": "order_id",
                     "physical_source": order_source,
+                    "rls_policies": list(sales_order_rls_policies),
                     "measures": [
                         {"name": "total_amount", "column": "total_amount", "type": "decimal"},
                     ],
@@ -317,6 +321,75 @@ def test_standard_single_grain_prd_query_across_dialects(dialect: DialectName) -
     parsed = sqlglot.parse_one(result.lineage_sql, read=sqlglot_dialect(dialect))
     assert isinstance(parsed, exp.Select)
     assert "EAST_CHINA" in result.lineage_sql
+
+
+@pytest.mark.parametrize(
+    ("operator", "value", "expected_sql"),
+    [
+        ("like", "EAST%", "LIKE %s"),
+        ("lte", 100, "<= %s"),
+    ],
+)
+def test_default_pipeline_accepts_like_and_lte_filters(
+    operator: str,
+    value: Any,
+    expected_sql: str,
+) -> None:
+    result = CompilerPipeline().compile(
+        SemanticQueryDSL(
+            metrics=["valid_gmv"],
+            filters=[
+                FilterConditionDSL(
+                    field="sales_order.region" if operator == "like" else "sales_order.order_status",
+                    operator=operator,
+                    value=value,
+                )
+            ],
+        ),
+        _build_commerce_ir(),
+    )
+
+    assert expected_sql in result.sql
+    assert result.bind_params == [value]
+
+
+def test_bare_pipeline_runs_default_ast_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[exp.Expression, DialectName]] = []
+
+    class RecordingASTGuard:
+        def validate(self, ast: exp.Expression, *, dialect: DialectName) -> exp.Expression:
+            calls.append((ast, dialect))
+            return ast
+
+    import semantic_layer.compiler.pipeline as pipeline_module
+
+    monkeypatch.setattr(pipeline_module, "ASTGuard", RecordingASTGuard)
+    pipeline = CompilerPipeline()
+    pipeline.compile(SemanticQueryDSL(metrics=["valid_gmv"]), _build_commerce_ir())
+
+    assert len(calls) == 1
+    assert isinstance(calls[0][0], exp.Select)
+    assert calls[0][1] == "postgresql"
+
+
+def test_bare_pipeline_enforces_default_rls_injector() -> None:
+    domain_ir = _build_commerce_ir(
+        allowed_tenants=("T1",),
+        sales_order_rls_policies=(
+            {"name": "tenant", "column": "tenant_id", "context_key": "tenant_id"},
+        ),
+    )
+    pipeline = CompilerPipeline()
+    dsl = SemanticQueryDSL(metrics=["valid_gmv"])
+
+    with pytest.raises(DSLValidationError) as missing_context:
+        pipeline.compile(dsl, domain_ir)
+    assert missing_context.value.error.error_code == "RLS_CONTEXT_MISSING"
+
+    result = pipeline.compile(dsl, domain_ir, caller_context={"tenant_id": "T1"})
+
+    assert result.bind_params == ["T1"]
+    assert '"t_sales_order"."tenant_id" = %s' in result.sql
 
 
 @pytest.mark.parametrize("dialect", ALL_DIALECTS)
@@ -547,9 +620,12 @@ async def test_hooks_invoked_in_stage_order_and_compute_executor_runs_off_thread
             domain_ir: DomainIR,
             bind_ctx: BindContext,
             caller_context: Any | None = None,
+            audit_metadata: list[dict[str, str]] | None = None,
         ) -> None:
             call_order.append("rls_injector")
             assert caller_context == {"tenant_id": "t_1"}
+            if audit_metadata is not None:
+                audit_metadata.append({"entity": "sales_order", "policy": "tenant", "action": "bypassed"})
             for grain in grain_plans:
                 tenant_param = bind_ctx.add_param(caller_context["tenant_id"])
                 grain.where_predicates.append(
@@ -619,7 +695,12 @@ async def test_hooks_invoked_in_stage_order_and_compute_executor_runs_off_thread
     assert compiled_tid[0] != main_tid
     assert call_order == ["partition_guard", "rls_injector", "ast_guard"]
     assert result.bind_params == ["t_1", "EAST_CHINA", "t_1"]
+    assert result.audit_metadata == [{"entity": "sales_order", "policy": "tenant", "action": "bypassed"}]
     assert '"t_sales_order"."dt" >= \'2026-01-01\'' in result.sql
     assert '"t_to_customer"."tenant_id" = %s' in result.sql
     assert '"t_sales_order"."tenant_id" = %s' in result.sql
+    assert result.sql.index('"t_sales_order"."tenant_id" = %s') > result.sql.index("WHERE")
+    assert result.sql.index('"t_to_customer"."tenant_id" = %s') > result.sql.index(" ON ")
+    assert "t_1" not in result.sql
+    assert "华东区" not in result.sql
     assert isinstance(sqlglot.parse_one(result.lineage_sql, read="postgres"), exp.Select)

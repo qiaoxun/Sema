@@ -5,7 +5,7 @@ import math
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
@@ -459,7 +459,7 @@ def _parse_temporal_literal(value: Any, data_type: FieldDataType, field_name: st
     if _ISO_DATE_RE.match(text):
         try:
             parsed_date = date.fromisoformat(text)
-            return datetime(parsed_date.year, parsed_date.month, parsed_date.day)
+            return datetime(parsed_date.year, parsed_date.month, parsed_date.day, tzinfo=UTC)
         except ValueError:
             pass
     elif _ISO_DATETIME_RE.match(text):
