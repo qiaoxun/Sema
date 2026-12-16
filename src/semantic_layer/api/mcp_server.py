@@ -1,9 +1,12 @@
 import json
 import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import BaseModel, ValidationError
 from starlette import status
 from starlette.applications import Starlette
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -23,6 +26,14 @@ from semantic_layer.config import (
     resolve_mcp_stateless_http,
     resolve_mcp_transport_settings,
 )
+from semantic_layer.retrieval.models import (
+    AgentToolErrorPayload,
+    ExplainQueryLineageRequest,
+    GetModelDetailsRequest,
+    LookupDimensionValuesRequest,
+    SearchAssetsRequest,
+)
+from semantic_layer.service.agent_service import AgentServiceError, AgentToolService
 
 _SQL_RESPONSE_KEYS = frozenset(
     {"sql", "compiled_sql", "lineage_sql", "query_sql", "sql_preview"}
@@ -349,6 +360,8 @@ def create_mcp_server(
     caller_context: CallerContext | None = None,
     *,
     settings: Settings | None = None,
+    agent_service: AgentToolService | None = None,
+    service_provider: Callable[[], AgentToolService | None] | None = None,
 ) -> FastMCP:
     """Create the MCP server with transport security resolved before app creation."""
     if settings is None:
@@ -362,6 +375,62 @@ def create_mcp_server(
         transport_security=_transport_security(settings),
     )
 
+    def _resolve_service(caller: CallerContext) -> AgentToolService:
+        resolved = (
+            service_provider() if service_provider is not None else None
+        ) or agent_service
+        if resolved is None:
+            payload = AgentToolErrorPayload(
+                error_code="SERVICE_UNAVAILABLE",
+                http_status=503,
+                retryable_by_agent=True,
+                message="Agent tool service is not configured.",
+                trace_id=caller.trace_id,
+            ).to_dict()
+            raise ToolError(json.dumps(payload, separators=(",", ":")))
+        return resolved
+
+    async def _run_tool(
+        call: Callable[[AgentToolService, CallerContext], Awaitable[BaseModel]],
+    ) -> dict[str, Any]:
+        with caller_context_scope(caller_context):
+            caller = require_authenticated()
+            service = _resolve_service(caller)
+            try:
+                response = await call(service, caller)
+            except AgentServiceError as exc:
+                redacted = redact_sql_response(
+                    exc.to_dict(),
+                    can_view_compiled_sql=caller.can_view_compiled_sql,
+                )
+                raise ToolError(json.dumps(redacted, separators=(",", ":"))) from exc
+            except ValidationError as exc:
+                safe_errors = [
+                    {
+                        "loc": [str(part) for part in err.get("loc", ())],
+                        "msg": str(err.get("msg", "")),
+                        "type": str(err.get("type", "")),
+                    }
+                    for err in exc.errors(include_url=False, include_input=False)
+                ]
+                err = AgentServiceError.sanitized(
+                    error_code="INVALID_REQUEST",
+                    http_status=422,
+                    retryable_by_agent=True,
+                    message="Tool request validation failed.",
+                    details={"validation_errors": safe_errors},
+                    trace_id=caller.trace_id,
+                )
+                redacted = redact_sql_response(
+                    err.to_dict(),
+                    can_view_compiled_sql=caller.can_view_compiled_sql,
+                )
+                raise ToolError(json.dumps(redacted, separators=(",", ":"))) from exc
+            return redact_sql_response(
+                response.model_dump(mode="json"),
+                can_view_compiled_sql=caller.can_view_compiled_sql,
+            )
+
     @mcp.tool()
     async def search_semantic_assets(
         query: str,
@@ -370,9 +439,19 @@ def create_mcp_server(
         top_k: int = 5,
     ) -> dict[str, Any]:
         """Hybrid vector + BM25 search over semantic entities, metrics, glossary, and verified queries."""
-        with caller_context_scope(caller_context):
-            require_authenticated()
-            raise NotImplementedError("Wired in Spec 05 retrieval service")
+        return await _run_tool(
+            lambda svc, caller: svc.search_semantic_assets(
+                SearchAssetsRequest.model_validate(
+                    {
+                        "query": query,
+                        "domain": domain,
+                        "asset_types": asset_types,
+                        "top_k": top_k,
+                    }
+                ),
+                caller,
+            )
+        )
 
     @mcp.tool()
     async def get_model_details(
@@ -381,35 +460,55 @@ def create_mcp_server(
         domain: str | None = None,
     ) -> dict[str, Any]:
         """Retrieve detailed entity dimensions, role-qualified relationships, metrics, and caveats."""
-        with caller_context_scope(caller_context):
-            require_authenticated()
-            raise NotImplementedError("Wired in Spec 05 metadata service")
+        return await _run_tool(
+            lambda svc, caller: svc.get_model_details(
+                GetModelDetailsRequest(
+                    entity_names=entity_names,
+                    metric_names=metric_names,
+                    domain=domain,
+                ),
+                caller,
+            )
+        )
 
     @mcp.tool()
     async def lookup_dimension_values(
         entity: str,
         dimension: str,
-        keyword: str,
+        keyword: str = "",
         limit: int = 10,
+        domain: str | None = None,
     ) -> dict[str, Any]:
         """Resolve spoken dimension aliases to physical warehouse codes."""
-        with caller_context_scope(caller_context):
-            require_authenticated()
-            raise NotImplementedError("Wired in Spec 05 enum lookup service")
+        return await _run_tool(
+            lambda svc, caller: svc.lookup_dimension_values(
+                LookupDimensionValuesRequest(
+                    entity=entity,
+                    dimension=dimension,
+                    keyword=keyword,
+                    limit=limit,
+                    domain=domain,
+                ),
+                caller,
+            )
+        )
 
     @mcp.tool()
     async def execute_semantic_query(dsl: dict[str, Any]) -> dict[str, Any]:
         """Compile and execute a deterministic Semantic Query DSL request."""
-        with caller_context_scope(caller_context):
-            require_authenticated()
-            raise NotImplementedError("Wired in Spec 03/04 compiler & execution engine")
+        return await _run_tool(
+            lambda svc, caller: svc.execute_semantic_query(dsl, caller)
+        )
 
     @mcp.tool()
     async def explain_query_lineage(query_id: str) -> dict[str, Any]:
         """Return physical tables, formulas, applied filters, and SQL for a past query_id (P1)."""
-        with caller_context_scope(caller_context):
-            require_authenticated()
-            raise NotImplementedError("P1 lineage endpoint")
+        return await _run_tool(
+            lambda svc, caller: svc.explain_query_lineage(
+                ExplainQueryLineageRequest(query_id=query_id),
+                caller,
+            )
+        )
 
     return mcp
 

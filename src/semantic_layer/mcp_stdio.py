@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from urllib.parse import urlparse
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import SecretStr
 
 from semantic_layer.api.mcp_server import create_mcp_server
@@ -16,6 +18,7 @@ from semantic_layer.auth.context import (
     verify_jwt_token,
 )
 from semantic_layer.config import Settings
+from semantic_layer.service.agent_service import AgentToolService
 
 StdioMode = Literal["proxy", "local"]
 
@@ -159,7 +162,18 @@ async def _forward_tool_call(
 
     async with httpx.AsyncClient(transport=transport, timeout=30.0) as client:
         response = await client.post(url, json=payload, headers=headers)
-        response.raise_for_status()
+        if response.is_error:
+            try:
+                err_body = response.json()
+            except ValueError:
+                err_body = None
+            if (
+                isinstance(err_body, dict)
+                and "error_code" in err_body
+                and "trace_id" in err_body
+            ):
+                raise ToolError(json.dumps(err_body, separators=(",", ":")))
+            response.raise_for_status()
         body = response.json()
 
     if not isinstance(body, dict):
@@ -220,8 +234,9 @@ def create_proxy_mcp_server(
     async def lookup_dimension_values(
         entity: str,
         dimension: str,
-        keyword: str,
+        keyword: str = "",
         limit: int = 10,
+        domain: str | None = None,
     ) -> dict[str, Any]:
         """Resolve spoken dimension aliases to physical warehouse codes."""
         return await _forward_tool_call(
@@ -232,6 +247,7 @@ def create_proxy_mcp_server(
                 "dimension": dimension,
                 "keyword": keyword,
                 "limit": limit,
+                "domain": domain,
             },
             transport=transport,
         )
@@ -263,6 +279,7 @@ def create_stdio_mcp_server(
     config: StdioConfig,
     transport: httpx.AsyncBaseTransport | None = None,
     settings: Settings | None = None,
+    agent_service: AgentToolService | None = None,
 ) -> FastMCP:
     """Create the MCP server configured for either remote HTTPS proxy or local dev mode."""
     if config.mode == "proxy":
@@ -270,9 +287,12 @@ def create_stdio_mcp_server(
 
     if config.mode == "local":
         caller_context = build_local_caller_context(config, settings)
-        if settings is None:
-            return create_mcp_server(caller_context=caller_context)
-        return create_mcp_server(caller_context=caller_context, settings=settings)
+        kwargs: dict[str, Any] = {}
+        if settings is not None:
+            kwargs["settings"] = settings
+        if agent_service is not None:
+            kwargs["agent_service"] = agent_service
+        return create_mcp_server(caller_context=caller_context, **kwargs)
 
     raise ValueError(f"Unsupported stdio mode: {config.mode}")
 
