@@ -19,9 +19,27 @@ class Settings(BaseSettings):
     meta_db_dsn: SecretStr = Field(...)
     meta_db_min_pool_size: int = Field(default=2, ge=1)
     meta_db_max_pool_size: int = Field(default=16, ge=2)
+    auto_migrate: bool = False
 
-    # AES-256-GCM envelope master key (base64 32 bytes)
+    # AES-256-GCM envelope master key (base64 32 bytes) & optional multi-key ring
     master_key: SecretStr = Field(...)
+    master_key_id: str = "v1"
+    master_keys_json: SecretStr | None = None
+
+    # Isolated warehouse connection pools
+    warehouse_pool_min_size: int = Field(default=1, ge=0)
+    warehouse_pool_max_size: int = Field(default=20, ge=1)
+    warehouse_acquire_timeout_sec: float = Field(default=3.0, gt=0)
+
+    # Async audit logging & retention
+    audit_queue_maxsize: int = Field(default=10_000, ge=1)
+    audit_batch_size: int = Field(default=500, ge=1)
+    audit_flush_interval_sec: float = Field(default=2.0, gt=0)
+    audit_retention_days: int = Field(default=30, ge=1)
+
+    # OpenTelemetry tracing
+    otel_service_name: str = "semantic-layer"
+    otel_exporter_otlp_endpoint: str | None = None
 
     # Multi-pod IR cache synchronization
     ir_cache_channel: str = "domain_published"
@@ -51,11 +69,19 @@ class Settings(BaseSettings):
     hmac_timestamp_skew_sec: float = Field(default=60.0, gt=0)
     unbounded_scan_roles: Annotated[tuple[str, ...], NoDecode] = ()
     hide_sql_roles: Annotated[tuple[str, ...], NoDecode] = ()
+    admin_roles: Annotated[tuple[str, ...], NoDecode] = ("admin", "semantic_admin")
+    platform_admin_roles: Annotated[tuple[str, ...], NoDecode] = ("platform_admin",)
     jwt_issuer: str | None = None
     jwt_audience: str | None = None
     strict_readonly_check: bool = True
 
-    @field_validator("unbounded_scan_roles", "hide_sql_roles", mode="before")
+    @field_validator(
+        "unbounded_scan_roles",
+        "hide_sql_roles",
+        "admin_roles",
+        "platform_admin_roles",
+        mode="before",
+    )
     @classmethod
     def parse_role_list(cls, value: Any) -> tuple[str, ...]:
         if isinstance(value, str):
