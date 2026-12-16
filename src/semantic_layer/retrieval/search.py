@@ -112,6 +112,7 @@ vec_candidates AS (
     FROM semantic_assets sa
     WHERE sa.version_id = ANY(%s::uuid[])
       AND sa.asset_type = ANY(%s)
+      AND sa.embedding IS NOT NULL
     ORDER BY sa.embedding <=> %s::vector ASC, sa.id ASC
     LIMIT %s
 )"""
