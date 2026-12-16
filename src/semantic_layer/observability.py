@@ -19,6 +19,11 @@ RETRIEVAL_DURATION_SECONDS = Histogram(
     "Hybrid retrieval duration",
     ["domain"],
 )
+AUDIT_DROPPED_TOTAL = Counter(
+    "sl_audit_dropped_total",
+    "Total dropped audit events due to queue overflow or shutdown",
+    ["reason"],
+)
 
 
 def configure_logging(level: str = "INFO") -> None:

@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Annotated
+
+from fastapi import Depends, HTTPException, Request, status
+
+from semantic_layer.auth.context import CallerContext, require_caller_context
+from semantic_layer.config import Settings
+
+
+def is_platform_admin(caller: CallerContext, settings: Settings) -> bool:
+    """Return True when the caller holds any configured platform_admin role."""
+    return bool(set(caller.roles) & set(settings.platform_admin_roles))
+
+
+async def require_admin_caller(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+) -> CallerContext:
+    """Require at least one admin or platform_admin role on the authenticated caller."""
+    app_state = getattr(request.app, "state", None)
+    app_settings = getattr(app_state, "settings", None)
+    settings = app_settings if isinstance(app_settings, Settings) else Settings()
+    allowed_roles = set(settings.admin_roles) | set(settings.platform_admin_roles)
+    if not (set(caller.roles) & allowed_roles):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "ADMIN_FORBIDDEN",
+                "message": "Admin role required",
+            },
+        )
+    return caller
+
+
+def assert_tenant_access(
+    caller: CallerContext,
+    resource_tenant_id: str | None,
+    *,
+    settings: Settings,
+    allowed_tenants: Sequence[str] | None = None,
+) -> None:
+    """Enforce tenant ownership for tenant admins while allowing platform admins globally."""
+    if is_platform_admin(caller, settings):
+        return
+    if resource_tenant_id is not None:
+        if resource_tenant_id == caller.tenant_id:
+            return
+    elif allowed_tenants and caller.tenant_id in allowed_tenants:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "error_code": "TENANT_FORBIDDEN",
+            "message": "Resource belongs to another tenant",
+        },
+    )
+
+
+__all__ = [
+    "assert_tenant_access",
+    "is_platform_admin",
+    "require_admin_caller",
+]

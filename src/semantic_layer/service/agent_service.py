@@ -226,6 +226,7 @@ class AuditEvent(BaseModel):
     domain_name: str | None = None
     datasource: str | None = None
     request_payload: dict[str, Any] = Field(default_factory=dict)
+    compiled_sql: str | None = None
     status: AuditStatus
     error_code: str | None = None
     compile_ms: int | None = None
@@ -698,6 +699,7 @@ class AgentToolService:
             else (str(raw_payload["domain"]) if raw_payload.get("domain") is not None else None)
         )
         datasource: str | None = None
+        compiled_sql: str | None = None
         compile_ms: int | None = None
         exec_ms: int | None = None
 
@@ -765,6 +767,7 @@ class AgentToolService:
                 caller,
             )
             compile_ms = int((time.perf_counter() - compile_start) * 1000)
+            compiled_sql = compiled.sql
 
             if dsl_model.dry_run:
                 rows: list[dict[str, Any]] = []
@@ -822,6 +825,7 @@ class AgentToolService:
                     domain_name=domain_name,
                     datasource=datasource,
                     request_payload=sanitized_payload,
+                    compiled_sql=compiled_sql,
                     status=_audit_status_for_error(err.error),
                     error_code=err.error_code,
                     compile_ms=compile_ms,
@@ -840,6 +844,7 @@ class AgentToolService:
                 domain_name=domain_name,
                 datasource=datasource,
                 request_payload=sanitized_payload,
+                compiled_sql=compiled_sql,
                 status="success",
                 compile_ms=compile_ms,
                 exec_ms=exec_ms,
