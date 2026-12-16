@@ -4,7 +4,7 @@ import math
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
@@ -50,19 +50,21 @@ def _error_response(exc: AgentServiceError, caller: CallerContext) -> JSONRespon
         exc.to_dict(),
         can_view_compiled_sql=caller.can_view_compiled_sql,
     )
-    headers: dict[str, str] | None = None
+    headers: dict[str, str] = {"X-Trace-Id": caller.trace_id}
     if exc.error_code == "RATE_LIMITED":
         retry_after = exc.error.details.get("retry_after_sec")
         if isinstance(retry_after, (int, float)):
-            headers = {"Retry-After": str(max(1, math.ceil(float(retry_after))))}
+            headers["Retry-After"] = str(max(1, math.ceil(float(retry_after))))
     return JSONResponse(status_code=exc.http_status, content=content, headers=headers)
 
 
 async def _invoke_agent_tool(
     request: Request,
+    response: Response,
     caller: CallerContext,
     call: Callable[[AgentToolService], Awaitable[BaseModel]],
 ) -> Any:
+    response.headers["X-Trace-Id"] = caller.trace_id
     service = _get_agent_service(request)
     try:
         result = await call(service)
@@ -76,9 +78,11 @@ async def _invoke_agent_tool(
 
 @router.get("/ping")
 async def agent_ping(
+    response: Response,
     caller: Annotated[CallerContext, Depends(require_caller_context)],
 ) -> dict[str, str]:
     """Scaffold liveness check for the OpenAPI agent tool router (Spec 05)."""
+    response.headers["X-Trace-Id"] = caller.trace_id
     return {"status": "ok", "scope": "agent"}
 
 
@@ -86,11 +90,13 @@ async def agent_ping(
 async def search_semantic_assets(
     payload: SearchAssetsRequest,
     request: Request,
+    response: Response,
     caller: Annotated[CallerContext, Depends(require_caller_context)],
 ) -> Any:
     """Hybrid vector + BM25 search over semantic entities, metrics, glossary, and verified queries."""
     return await _invoke_agent_tool(
         request,
+        response,
         caller,
         lambda svc: svc.search_semantic_assets(payload, caller),
     )
@@ -100,11 +106,13 @@ async def search_semantic_assets(
 async def get_model_details(
     payload: GetModelDetailsRequest,
     request: Request,
+    response: Response,
     caller: Annotated[CallerContext, Depends(require_caller_context)],
 ) -> Any:
     """Retrieve detailed entity dimensions, role-qualified relationships, metrics, and caveats."""
     return await _invoke_agent_tool(
         request,
+        response,
         caller,
         lambda svc: svc.get_model_details(payload, caller),
     )
@@ -114,11 +122,13 @@ async def get_model_details(
 async def lookup_dimension_values(
     payload: LookupDimensionValuesRequest,
     request: Request,
+    response: Response,
     caller: Annotated[CallerContext, Depends(require_caller_context)],
 ) -> Any:
     """Resolve spoken dimension aliases to physical warehouse codes."""
     return await _invoke_agent_tool(
         request,
+        response,
         caller,
         lambda svc: svc.lookup_dimension_values(payload, caller),
     )
@@ -128,12 +138,14 @@ async def lookup_dimension_values(
 async def execute_semantic_query(
     payload: ExecuteSemanticQueryToolRequest | SemanticQueryDSL,
     request: Request,
+    response: Response,
     caller: Annotated[CallerContext, Depends(require_caller_context)],
 ) -> Any:
     """Compile and execute a deterministic Semantic Query DSL request."""
     dsl = payload.dsl if isinstance(payload, ExecuteSemanticQueryToolRequest) else payload
     return await _invoke_agent_tool(
         request,
+        response,
         caller,
         lambda svc: svc.execute_semantic_query(dsl, caller),
     )
@@ -143,11 +155,13 @@ async def execute_semantic_query(
 async def explain_query_lineage(
     payload: ExplainQueryLineageRequest,
     request: Request,
+    response: Response,
     caller: Annotated[CallerContext, Depends(require_caller_context)],
 ) -> Any:
     """Return physical tables, formulas, applied filters, and SQL for a past query_id (P1)."""
     return await _invoke_agent_tool(
         request,
+        response,
         caller,
         lambda svc: svc.explain_query_lineage(payload, caller),
     )

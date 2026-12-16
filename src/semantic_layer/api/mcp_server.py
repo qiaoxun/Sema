@@ -6,6 +6,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from opentelemetry.trace import Status, StatusCode
 from pydantic import BaseModel, ValidationError
 from starlette import status
 from starlette.applications import Starlette
@@ -14,6 +15,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from semantic_layer.auth.context import (
     AuthError,
     CallerContext,
+    _safe_trace_id,
     caller_context_scope,
     extract_caller_context,
     get_current_caller,
@@ -26,6 +28,7 @@ from semantic_layer.config import (
     resolve_mcp_stateless_http,
     resolve_mcp_transport_settings,
 )
+from semantic_layer.observability import trace_span
 from semantic_layer.retrieval.models import (
     AgentToolErrorPayload,
     ExplainQueryLineageRequest,
@@ -300,44 +303,76 @@ class _AuthContextMiddleware:
             "path": "/" if scope.get("path") in {"", "/"} else scope["path"],
         }
         request = Request(scope, receive=receive)
-        try:
-            if self.caller_context is not None:
-                context = self.caller_context
-            else:
-                configured_settings = self.settings
-                if configured_settings is None:
-                    app_state = getattr(request.app, "state", None)
-                    configured_settings = getattr(app_state, "settings", None)
-                if configured_settings is None:
-                    authorization = request.headers.get("Authorization", "")
-                    has_hmac_headers = any(
-                        request.headers.get(name)
-                        for name in (
-                            "X-SL-Auth-Context",
-                            "X-SL-Signature",
-                            "X-SL-Timestamp",
+        incoming_trace_id = _safe_trace_id(
+            request.headers.get("x-trace-id") or request.headers.get("traceparent")
+        )
+        auth_error: AuthError | None = None
+        context: CallerContext | None = None
+        with trace_span(
+            "auth",
+            trace_id=incoming_trace_id,
+            attributes={"transport": "mcp"},
+        ) as auth_span:
+            try:
+                if self.caller_context is not None:
+                    context = self.caller_context
+                else:
+                    configured_settings = self.settings
+                    if configured_settings is None:
+                        app_state = getattr(request.app, "state", None)
+                        configured_settings = getattr(app_state, "settings", None)
+                    if configured_settings is None:
+                        authorization = request.headers.get("Authorization", "")
+                        has_hmac_headers = any(
+                            request.headers.get(name)
+                            for name in (
+                                "X-SL-Auth-Context",
+                                "X-SL-Signature",
+                                "X-SL-Timestamp",
+                            )
                         )
-                    )
-                    if (
-                        not authorization.lower().startswith("bearer ")
-                        and not has_hmac_headers
-                    ):
-                        raise AuthError("Authentication required")
-                    raise AuthError(
-                        "Authentication is not configured",
-                        status.HTTP_503_SERVICE_UNAVAILABLE,
-                    )
-                context = extract_caller_context(request, configured_settings)
-        except AuthError as exc:
+                        if (
+                            not authorization.lower().startswith("bearer ")
+                            and not has_hmac_headers
+                        ):
+                            raise AuthError("Authentication required")
+                        raise AuthError(
+                            "Authentication is not configured",
+                            status.HTTP_503_SERVICE_UNAVAILABLE,
+                        )
+                    context = extract_caller_context(request, configured_settings)
+                auth_span.set_attribute("sl.trace_id", context.trace_id)
+            except AuthError as exc:
+                auth_error = exc
+                auth_span.record_exception(exc)
+                auth_span.set_status(Status(StatusCode.ERROR, "AuthError"))
+
+        if auth_error is not None or context is None:
             from starlette.responses import JSONResponse
 
-            await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(
-                scope, receive, send
-            )
+            assert auth_error is not None
+            await JSONResponse(
+                {"detail": auth_error.detail},
+                status_code=auth_error.status_code,
+                headers={"X-Trace-Id": incoming_trace_id},
+            )(scope, receive, send)
             return
+
+        state = dict(app_scope.get("state", {}))
+        state["sl_trace_id"] = context.trace_id
+        app_scope["state"] = state
+
+        async def send_with_trace_id(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                if not any(key.lower() == b"x-trace-id" for key, _ in headers):
+                    headers.append((b"x-trace-id", context.trace_id.encode("utf-8")))
+                    message = {**message, "headers": headers}
+            await send(message)
+
         token = set_current_caller(context)
         try:
-            await self.app(app_scope, receive, send)
+            await self.app(app_scope, receive, send_with_trace_id)
         finally:
             reset_current_caller(token)
 

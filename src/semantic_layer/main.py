@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import structlog
 from fastapi import FastAPI, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -12,22 +13,41 @@ from semantic_layer.api.mcp_server import (
     create_mcp_http_app,
     create_mcp_server,
 )
+from semantic_layer.auth.crypto import CredentialCipher
 from semantic_layer.compiler.pipeline import CompilerPipeline
 from semantic_layer.compute import ComputeExecutor
 from semantic_layer.config import Settings
 from semantic_layer.execution.executor import QueryExecutor
-from semantic_layer.observability import configure_logging, metrics_response
+from semantic_layer.execution.pool_manager import DatasourcePoolManager
+from semantic_layer.observability import (
+    POOL_IN_USE_CONNECTIONS,
+    TraceIdMiddleware,
+    configure_logging,
+    init_tracing,
+    metrics_response,
+)
 from semantic_layer.retrieval.embeddings import EmbeddingClient
-from semantic_layer.retrieval.enum_lookup import EnumLookupService
+from semantic_layer.retrieval.enum_lookup import (
+    EnumLookupService,
+    WarehouseAdapterResolver,
+)
 from semantic_layer.retrieval.model_details import ModelDetailsService
 from semantic_layer.retrieval.rate_limiter import InMemoryRateLimiter
 from semantic_layer.retrieval.search import (
     HybridSearchService,
     PostgresSemanticAssetStore,
 )
-from semantic_layer.service.agent_service import AgentToolService
+from semantic_layer.service.agent_service import AgentToolService, AuditSink
+from semantic_layer.storage.audit import AsyncPostgresAuditSink, PostgresAuditQueryStore
+from semantic_layer.storage.crawler import SchemaCrawler
+from semantic_layer.storage.datasources import PostgresDatasourceStore
 from semantic_layer.storage.db import MetadataDB
+from semantic_layer.storage.enum_store import PostgresEnumSampleStore
 from semantic_layer.storage.ir_cache import DomainIRCache, PostgresPublishedDomainStore
+from semantic_layer.storage.migrations import MigrationRunner
+from semantic_layer.storage.publisher import ModelPublisher
+
+logger = structlog.get_logger(__name__)
 
 
 class _McpRootPathAdapter:
@@ -46,8 +66,10 @@ def _build_agent_service(
     meta_db: MetadataDB,
     ir_cache: DomainIRCache,
     compute_executor: ComputeExecutor,
+    pool_manager: WarehouseAdapterResolver | None = None,
+    audit_sink: AuditSink | None = None,
 ) -> tuple[AgentToolService, EmbeddingClient, InMemoryRateLimiter]:
-    """Assemble the unified AgentToolService with retrieval and compilation dependencies."""
+    """Assemble the unified AgentToolService with retrieval, execution, and audit dependencies."""
     embedding_client = EmbeddingClient.from_settings(active_settings)
     asset_store = PostgresSemanticAssetStore(meta_db)
     search_service = HybridSearchService(
@@ -59,9 +81,12 @@ def _build_agent_service(
     )
     model_details_service = ModelDetailsService(ir_cache)
     rate_limiter = InMemoryRateLimiter()
+    sample_store = PostgresEnumSampleStore(meta_db)
     enum_lookup_service = EnumLookupService(
         ir_cache=ir_cache,
+        sample_store=sample_store,
         rate_limiter=rate_limiter,
+        adapter_resolver=pool_manager,
     )
     service = AgentToolService(
         ir_cache=ir_cache,
@@ -70,7 +95,11 @@ def _build_agent_service(
         enum_lookup_service=enum_lookup_service,
         compiler_pipeline=CompilerPipeline(),
         compute_executor=compute_executor,
-        query_executor=QueryExecutor(),
+        query_executor=QueryExecutor(
+            strict_readonly=active_settings.strict_readonly_check,
+        ),
+        adapter_resolver=pool_manager,
+        audit_sink=audit_sink,
     )
     return service, embedding_client, rate_limiter
 
@@ -107,12 +136,37 @@ def create_app(
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         active_settings = settings if settings is not None else Settings()
         configure_logging(active_settings.log_level)
+        init_tracing(
+            active_settings.otel_service_name,
+            active_settings.otel_exporter_otlp_endpoint,
+        )
 
         meta_db = MetadataDB(
             dsn=active_settings.meta_db_dsn.get_secret_value(),
             min_size=active_settings.meta_db_min_pool_size,
             max_size=active_settings.meta_db_max_pool_size,
         )
+        cipher = CredentialCipher.from_settings(active_settings)
+        datasource_store = PostgresDatasourceStore(meta_db, cipher)
+        pool_manager = DatasourcePoolManager(
+            datasource_store,
+            min_size=active_settings.warehouse_pool_min_size,
+            max_size=active_settings.warehouse_pool_max_size,
+            acquire_timeout_sec=active_settings.warehouse_acquire_timeout_sec,
+            strict_readonly=active_settings.strict_readonly_check,
+            on_in_use_change=lambda ds, count: POOL_IN_USE_CONNECTIONS.labels(
+                datasource=ds
+            ).set(count),
+        )
+        schema_crawler = SchemaCrawler(meta_db, pool_manager)
+        audit_sink = AsyncPostgresAuditSink(
+            meta_db,
+            queue_maxsize=active_settings.audit_queue_maxsize,
+            batch_size=active_settings.audit_batch_size,
+            flush_interval_sec=active_settings.audit_flush_interval_sec,
+        )
+        audit_query_store = PostgresAuditQueryStore(meta_db)
+
         store = PostgresPublishedDomainStore(meta_db)
         ir_cache = DomainIRCache(
             store=store,
@@ -128,11 +182,25 @@ def create_app(
             meta_db=meta_db,
             ir_cache=ir_cache,
             compute_executor=compute_executor,
+            pool_manager=pool_manager,
+            audit_sink=audit_sink,
+        )
+        model_publisher = ModelPublisher(
+            meta_db,
+            embedding_client=embedding_client,
+            ir_cache_channel=active_settings.ir_cache_channel,
         )
 
         app_instance.state.settings = active_settings
         mcp_app.settings = active_settings
         app_instance.state.meta_db = meta_db
+        app_instance.state.cipher = cipher
+        app_instance.state.datasource_store = datasource_store
+        app_instance.state.pool_manager = pool_manager
+        app_instance.state.schema_crawler = schema_crawler
+        app_instance.state.model_publisher = model_publisher
+        app_instance.state.audit_sink = audit_sink
+        app_instance.state.audit_query_store = audit_query_store
         app_instance.state.ir_cache = ir_cache
         app_instance.state.compute_executor = compute_executor
         app_instance.state.mcp = mcp
@@ -143,12 +211,27 @@ def create_app(
 
         await meta_db.open()
         try:
+            if active_settings.auto_migrate:
+                await MigrationRunner(meta_db).apply_pending()
+            await audit_sink.start()
             await ir_cache.start()
             async with mcp.session_manager.run():
                 yield
         finally:
-            await ir_cache.stop()
-            await meta_db.close()
+            for step_name, step in (
+                ("audit_sink.stop", audit_sink.stop),
+                ("pool_manager.close_all", pool_manager.close_all),
+                ("ir_cache.stop", ir_cache.stop),
+                ("meta_db.close", meta_db.close),
+            ):
+                try:
+                    await step()
+                except Exception as exc:  # noqa: BLE001 — teardown must close remaining resources
+                    logger.warning(
+                        "lifespan_shutdown_error",
+                        step=step_name,
+                        error_type=type(exc).__name__,
+                    )
 
     application = FastAPI(
         title=settings.app_name if settings is not None else "semantic-layer",
@@ -166,6 +249,7 @@ def create_app(
         settings=settings,
         rest_only=True,
     )
+    application.add_middleware(TraceIdMiddleware)
     application.include_router(build_health_router())
     application.include_router(agent_router)
     application.include_router(admin_router)

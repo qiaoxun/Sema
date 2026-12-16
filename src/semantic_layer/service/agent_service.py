@@ -29,6 +29,13 @@ from semantic_layer.execution.executor import (
     QueryTimeoutError,
     ReadOnlyViolation,
 )
+from semantic_layer.observability import (
+    COMPILE_DURATION_SECONDS,
+    GUARDRAIL_BLOCKS_TOTAL,
+    RETRIEVAL_DURATION_SECONDS,
+    guardrail_rule_for_error_code,
+    trace_span,
+)
 from semantic_layer.retrieval.enum_lookup import (
     EnumLookupService,
     WarehouseAdapterResolver,
@@ -247,6 +254,12 @@ class NoopAuditSink:
 
     async def record(self, event: AuditEvent) -> None:
         return None
+
+
+def _record_guardrail_block(error_code: str) -> None:
+    rule = guardrail_rule_for_error_code(error_code)
+    if rule is not None:
+        GUARDRAIL_BLOCKS_TOTAL.labels(rule=rule).inc()
 
 
 def _audit_status_for_error(error: AgentToolErrorPayload) -> AuditStatus:
@@ -574,6 +587,7 @@ class AgentToolService:
                 message=unconfigured_message,
                 trace_id=caller.trace_id,
             )
+            _record_guardrail_block(err.error_code)
             await self._emit_audit(
                 AuditEvent(
                     query_id=query_id,
@@ -588,10 +602,20 @@ class AgentToolService:
                 )
             )
             raise err
+        retrieval_start = time.perf_counter()
         try:
-            response = await call()
+            with trace_span(
+                "retrieval",
+                trace_id=caller.trace_id,
+                attributes={
+                    "tool": tool_name,
+                    **({"domain": domain_name} if domain_name else {}),
+                },
+            ):
+                response = await call()
         except Exception as exc:
             err = self._normalize_error(exc, trace_id=caller.trace_id)
+            _record_guardrail_block(err.error_code)
             await self._emit_audit(
                 AuditEvent(
                     query_id=query_id,
@@ -606,6 +630,10 @@ class AgentToolService:
                 )
             )
             raise err from exc
+        finally:
+            RETRIEVAL_DURATION_SECONDS.labels(domain=domain_name or "all").observe(
+                time.perf_counter() - retrieval_start
+            )
 
         await self._emit_audit(
             AuditEvent(
@@ -759,14 +787,30 @@ class AgentToolService:
                 )
 
             compile_start = time.perf_counter()
-            compiled = await self._compute_executor.run(
-                self._compile_query,
-                dsl_model,
-                domain_ir,
-                dialect,
-                caller,
-            )
-            compile_ms = int((time.perf_counter() - compile_start) * 1000)
+            try:
+                with trace_span(
+                    "compile",
+                    trace_id=trace_id,
+                    attributes={
+                        "domain": domain_name,
+                        "dialect": dialect,
+                        "datasource": datasource,
+                    },
+                ):
+                    compiled = await self._compute_executor.run(
+                        self._compile_query,
+                        dsl_model,
+                        domain_ir,
+                        dialect,
+                        caller,
+                    )
+            finally:
+                compile_elapsed = time.perf_counter() - compile_start
+                COMPILE_DURATION_SECONDS.labels(
+                    domain=domain_name,
+                    dialect=dialect,
+                ).observe(compile_elapsed)
+                compile_ms = int(compile_elapsed * 1000)
             compiled_sql = compiled.sql
 
             if dsl_model.dry_run:
@@ -778,7 +822,21 @@ class AgentToolService:
             else:
                 assert adapter is not None
                 exec_start = time.perf_counter()
-                result = await self._query_executor.execute(compiled, adapter, grants=grants)
+                with trace_span(
+                    "warehouse_exec",
+                    trace_id=trace_id,
+                    attributes={
+                        "domain": domain_name,
+                        "dialect": dialect,
+                        "datasource": datasource,
+                    },
+                ):
+                    result = await self._query_executor.execute(
+                        compiled,
+                        adapter,
+                        grants=grants,
+                        datasource_name=datasource,
+                    )
                 exec_ms = int((time.perf_counter() - exec_start) * 1000)
                 rows = list(result.get("rows", ()))
                 row_count = len(rows)
@@ -815,6 +873,7 @@ class AgentToolService:
             )
         except Exception as exc:
             err = self._normalize_error(exc, trace_id=trace_id, datasource=datasource)
+            _record_guardrail_block(err.error_code)
             await self._emit_audit(
                 AuditEvent(
                     query_id=query_id,

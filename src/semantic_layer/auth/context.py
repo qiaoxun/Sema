@@ -22,6 +22,7 @@ from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from semantic_layer.config import Settings
+from semantic_layer.observability import trace_span
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -278,17 +279,28 @@ async def require_caller_context(request: Request) -> AsyncIterator[CallerContex
     """Bind the verified request caller for the dependency's request lifetime."""
     app_state = getattr(request.app, "state", None)
     settings = getattr(app_state, "settings", None)
+    incoming_trace_id = _safe_trace_id(
+        request.headers.get("x-trace-id") or request.headers.get("traceparent")
+    )
     if settings is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required",
-        )
+        with trace_span("auth", trace_id=incoming_trace_id, attributes={"transport": "rest"}):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+            )
 
-    try:
-        context = extract_caller_context(request, settings)
-    except AuthError as exc:
-        raise exc.to_http_exception() from exc
+    with trace_span(
+        "auth",
+        trace_id=incoming_trace_id,
+        attributes={"transport": "rest"},
+    ) as auth_span:
+        try:
+            context = extract_caller_context(request, settings)
+        except AuthError as exc:
+            raise exc.to_http_exception() from exc
+        auth_span.set_attribute("sl.trace_id", context.trace_id)
 
+    request.state.sl_trace_id = context.trace_id
     token = set_current_caller(context)
     try:
         yield context

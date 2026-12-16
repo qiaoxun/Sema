@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from semantic_layer.compiler.pipeline import CompiledQuery
 from semantic_layer.execution.formatter import MAX_PAYLOAD_BYTES, ResultFormatter
+from semantic_layer.observability import WAREHOUSE_EXEC_DURATION_SECONDS
 
 Dialect = Literal["postgresql", "mysql", "doris"]
 SYSTEM_MAX_LIMIT = 5_000
@@ -163,10 +165,12 @@ class QueryExecutor:
         *,
         grants: Iterable[str] | None = None,
         strict_readonly_check_enabled: bool | None = None,
+        datasource_name: str | None = None,
     ) -> dict[str, Any]:
         limit = compiled_query.effective_limit
         if not 1 <= limit <= SYSTEM_MAX_LIMIT:
             raise ValueError("effective_limit must be between 1 and 5000")
+        started = time.perf_counter()
         try:
             readonly_enabled = (
                 self.strict_readonly
@@ -216,6 +220,10 @@ class QueryExecutor:
             formatted["metadata"] = execution_metadata
             return formatted
         finally:
+            WAREHOUSE_EXEC_DURATION_SECONDS.labels(
+                datasource=datasource_name or "unknown",
+                dialect=compiled_query.dialect,
+            ).observe(time.perf_counter() - started)
             release = getattr(adapter, "release", None)
             if release is not None:
                 await release()
