@@ -34,9 +34,14 @@ class Settings(BaseSettings):
     embed_base_url: str = "http://localhost:8080/v1"
     embed_model: str = "BAAI/bge-m3"
     embed_api_key: SecretStr | None = None
+    embed_dim: int = Field(default=1024, ge=64, le=4096)
     embed_timeout_ms: int = Field(default=250, ge=50)
     embed_circuit_fail_threshold: int = Field(default=5, ge=1)
     embed_circuit_reset_sec: int = Field(default=30, ge=5)
+    embed_cache_maxsize: int = Field(default=1024, ge=1)
+    embed_cache_ttl_sec: int = Field(default=300, ge=1)
+    search_w_vec: float = Field(default=0.6, ge=0.0, le=1.0)
+    search_w_bm25: float = Field(default=0.4, ge=0.0, le=1.0)
 
     # Authentication
     jwt_secret: SecretStr | None = None
