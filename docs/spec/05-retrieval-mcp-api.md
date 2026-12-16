@@ -20,12 +20,13 @@ PostgreSQL's built-in `simple` text search config splits only on whitespace and 
 
 ### 1.2 Pluggable Embeddings & RRF Fusion Query
 
-* **Embedding Client (`embeddings.py`):** OpenAI-compatible HTTP client (`POST {base_url}/embeddings`) supporting private on-prem inference servers (e.g., BGE-M3 / Qwen3-Embedding via vLLM, TEI, or Ollama) as well as cloud providers. Vector dimension is configurable (default `1024`), indexed with **pgvector HNSW** (`vector_cosine_ops`, `m=16`, `ef_construction=64`).
+* **Embedding Client (`embeddings.py`):** OpenAI-compatible HTTP client (`POST {base_url}/embeddings`) supporting private on-prem inference servers (e.g., BGE-M3 / Qwen3-Embedding via vLLM, TEI, or Ollama) as well as cloud providers. Vector dimension is configurable (default `1024`), indexed with **pgvector HNSW** (`vector_cosine_ops`, `m=16`, `ef_construction=64`). Protected by `embed_timeout_ms` (default `250` ms) and a circuit breaker (`embed_circuit_fail_threshold`, `embed_circuit_reset_sec`).
 * **Query Path:**
   1. Compute query embedding (cached in an in-memory TTL/LRU cache for repeated phrases) and Python `jieba` query tokens in parallel.
-  2. Run a single SQL query combining Top-`4*top_k` vector candidates + Top-`4*top_k` `ts_rank_cd` BM25-like candidates (plus `pg_trgm` `similarity` fallback for short code/exact terms) and fuse ranks via **Reciprocal Rank Fusion (RRF)**:
+  2. **Query-Time Lexical Fallback:** If embedding generation fails, times out, returns mismatched vector dimensions, or the circuit breaker is open during `search_semantic_assets`, fall back automatically to lexical-only search (`tsvector` + `pg_trgm`) and return `search_mode: "lexical_fallback"` (keeping publish-time indexing strict).
+  3. Run a single PostgreSQL query over `SemanticAssetStore` combining Top-`4*top_k` vector candidates + Top-`4*top_k` `ts_rank_cd` BM25-like candidates (plus `pg_trgm` `similarity` fallback for short code/exact terms) and fuse ranks via **Reciprocal Rank Fusion (RRF)** (`w_vec=0.6`, `w_bm25=0.4`, `k=60`):
      $$\text{RRF}(d) = \frac{w_{\text{vec}}}{60 + \text{rank}_{\text{vec}}(d)} + \frac{w_{\text{bm25}}}{60 + \text{rank}_{\text{bm25}}(d)}$$
-  3. Filter by active `published_version_id` (and domain if specified). Return `top_k` (default 5) grouped by asset type.
+  4. Filter strictly by active `published_version_id` and tenant-visible domains (`DomainIR.allowed_tenants`): omit restricted domains when `domain` is null, and raise **403 `TENANT_FORBIDDEN`** if an explicit restricted `domain` is requested. Exclude `hidden: true` dimensions from Entity cards. Bound `top_k` (`1..50`, default `5`).
 
 ---
 
@@ -34,19 +35,22 @@ PostgreSQL's built-in `simple` text search config splits only on whitespace and 
 Solves spoken-language-to-code mismatch (`"华东区"` → `"EAST_CHINA"`) without overloading production warehouses:
 
 1. **Tier 1 — Metadata Dictionary & Sample Cache (Default):**
-   * Search the dimension's YAML `enum_mapping` (both physical codes and alias lists) and any cached samples (`enum_sample_cache`, populated by V1.1 `FR-103` or manual seed).
-   * Match using case-insensitive exact/prefix match + `jieba` token overlap + Levenshtein/trigram similarity.
-   * If matches are found (or `allow_live_lookup` is `false`), return immediately (`source: "dictionary"`).
+   * Reject `hidden: true` dimensions (`UNKNOWN_DIMENSION`) and unauthorized domains (`403 TENANT_FORBIDDEN`).
+   * Search the dimension's YAML `enum_mapping` (both physical codes and alias lists) and any cached samples (`EnumSampleStore`, populated by V1.1 `FR-103` or manual seed).
+   * Match using deterministic exact/prefix match + `jieba` token overlap + similarity scoring. Return ranked `matches` cleanly (ambiguity raises `AMBIGUOUS_ENUM_ALIAS` only during query validation in `execute_semantic_query`, not during discovery). Bound `limit` (`1..100`, default `10`).
+   * If `limit` matches are found (or `allow_live_lookup` is `false`), return immediately (`source: "dictionary"` / `"sample_cache"`).
 2. **Tier 2 — Opt-In Live Warehouse Passthrough:**
    * Triggered **only** when `dimension.allow_live_lookup: true` in YAML and Tier 1 returns fewer than `limit` matches.
-   * Protected by a per-`(tenant_id, datasource_id, user_id)` token-bucket rate limiter (default: 10 requests/min) and strict 3-second query timeout.
-   * **Mandatory RLS Injection (`FR-402`):** Compiles `SELECT DISTINCT <col> FROM <table> WHERE (<entity_rls>) AND LOWER(CAST(<col> AS CHAR/TEXT)) LIKE %s ESCAPE '\' LIMIT %s` with parameterized `%keyword%` (`\`-escaped wildcard characters).
+   * Protected by an async `RateLimiter` protocol (in-memory per-`(tenant_id, datasource_id, user_id)` token bucket at `10` req/min in Spec 05, with PostgreSQL-backed implementation wired in Spec 06) returning **429 `RATE_LIMITED`** with `Retry-After` on exhaustion, and a strict **3-second** `QueryExecutor` timeout.
+   * **Mandatory RLS Injection (`FR-402`):** Compiles `SELECT DISTINCT <col> FROM <table>|<vv_cte> WHERE (<entity_rls>) AND LOWER(CAST(<col> AS CHAR/TEXT)) LIKE %s ESCAPE '\' LIMIT %s` with parameterized `%keyword%` (`\`-escaped wildcard characters).
 
 ---
 
 ## 3. MCP Server & OpenAPI REST Tool Contracts
 
-Both **MCP Server** (Streamable HTTP at `/mcp` and Stdio binary `semantic-layer-mcp`) and **OpenAPI REST** (`/api/v1/agent/tools/*`) wrap the same Pydantic service layer. **Zero auth parameters appear in tool schemas.**
+Both **MCP Server** (Streamable HTTP at `/mcp` and Stdio binary `semantic-layer-mcp`) and **OpenAPI REST** (`POST /api/v1/agent/tools/{tool_name}`) wrap the same `AgentToolService` Pydantic service layer. **Zero auth parameters appear in tool schemas.**
+* **Service Boundaries vs. Spec 06:** Spec 05 implements the retrieval engine and all 5 Agent tools (REST + MCP + stdio) against narrow storage/infra protocols (`SemanticAssetStore`, `EnumSampleStore`, `RateLimiter`, `WarehouseAdapterResolver`, `AuditSink`). PostgreSQL DDL/migrations, Admin CRUD/crawl/publish endpoints (Sec 4), per-datasource pool manager, and async audit writer live in **Spec 06**.
+* **Error Envelope Parity:** Failures raise/serialize `SelfHealingError` with `trace_id`. REST endpoints return the matching HTTP status (`403`/`422`/`429`/`501`/`502`/`504`) and JSON body; MCP tools raise FastMCP `ToolError` containing the JSON-serialized envelope (`isError=true`), keeping SQL redacted when `caller.can_view_compiled_sql` is `false`.
 
 ### 3.1 Tool Summary & Progressive Workflow
 
@@ -105,6 +109,7 @@ search_semantic_assets ──▶ get_model_details ──▶ lookup_dimension_va
 
 #### Tool 4: `execute_semantic_query` (P0)
 * **Input:** `SemanticQueryDSL` (see [02-yaml-dsl-schema.md](./02-yaml-dsl-schema.md#2-semantic-query-dsl-specification-execute_semantic_query)).
+* **Execution & `dry_run`:** Validates DSL (`DSLValidator`), compiles SQL (`CompilerPipeline` with default `PartitionGuard`, `RLSInjector`, `ASTGuard`), and—unless `dry_run: true`—executes via `QueryExecutor` + `ResultFormatter`. Emits a redacted `AuditEvent` (no credentials, claims, or unauthorized SQL) to an async `AuditSink` protocol. Decimal values serialize as strings to preserve exact precision.
 * **Output (`FR-306`):**
   ```json
   {
@@ -117,7 +122,7 @@ search_semantic_assets ──▶ get_model_details ──▶ lookup_dimension_va
       {"name": "valid_gmv", "type": "decimal", "role": "metric", "non_additive": false}
     ],
     "rows": [
-      {"customer.industry": "Retail", "sales_order.order_date": "2026-01-01", "valid_gmv": 1250000.50}
+      {"customer.industry": "Retail", "sales_order.order_date": "2026-01-01", "valid_gmv": "1250000.50"}
     ],
     "row_count": 1,
     "is_truncated": false,
@@ -141,11 +146,11 @@ search_semantic_assets ──▶ get_model_details ──▶ lookup_dimension_va
 
 #### Tool 5: `explain_query_lineage` (P1 — Interface Reserved in V1.0)
 * **Input:** `{"query_id": "qry_01JF..."}`
-* **Output:** Reads from `query_audit_logs` (scoped by `tenant_id` & `user_id`/`roles`) returning physical tables, metric formulas, effective filters & RLS scopes, and compiled SQL.
+* **Behavior in V1.0:** Registered on REST, MCP, and stdio proxy; returns HTTP `501` (`FEATURE_NOT_AVAILABLE`, `retryable_by_agent: false`) until full lineage lookup from `query_audit_logs` is enabled in P1.
 
 ---
 
-## 4. Admin & Control-Plane REST Endpoints
+## 4. Admin & Control-Plane REST Endpoints *(Implemented in Spec 06)*
 
 | Endpoint | PRD Ref | Purpose |
 | --- | --- | --- |
@@ -185,6 +190,9 @@ All validation, planning, and guardrail failures return a consistent JSON struct
 | `MISSING_PARTITION_FILTER` | 422 | Yes | Large table lacks bounded partition predicate; returns `partition_dimension` & `max_range_days` |
 | `PARTITION_RANGE_EXCEEDED` | 422 | Yes | Requested `date_range` exceeds `max_range_days`; returns exact limit |
 | `RLS_CONTEXT_MISSING` | 403 | No | Required auth claim missing/empty (fail-closed) |
+| `TENANT_FORBIDDEN` | 403 | No | Authenticated tenant is excluded from `domain.allowed_tenants` |
+| `RATE_LIMITED` | 429 | Yes | Tier 2 live-lookup quota exhausted; include `Retry-After` guidance |
+| `FEATURE_NOT_AVAILABLE` | 501 | No | Reserved P1 interface (`explain_query_lineage`) in V1.0 |
 | `AST_SECURITY_VIOLATION` | 400/403 | No | Read-only AST check rejected unexpected node/function |
 | `QUERY_TIMEOUT` | 504 | Yes | Exceeded 30s execution limit; suggest narrowing `date_range` or adding filters |
 | `WAREHOUSE_EXECUTION_ERROR` | 502 | Conditional | Sanitized DB driver error (with `trace_id`, never raw credentials) |
