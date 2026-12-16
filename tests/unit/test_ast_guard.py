@@ -236,3 +236,28 @@ def test_virtual_view_select_star_satisfies_rls_projection() -> None:
     assert validate_virtual_view_sql(
         "SELECT o.* FROM orders AS o", dialect="postgresql", required_rls_columns={"tenant_id"}
     )
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql"),
+    [
+        (
+            "postgresql",
+            "SELECT DISTINCT region_code FROM orders WHERE LOWER(CAST(region_code AS TEXT)) LIKE ? ESCAPE '\\' LIMIT ?",
+        ),
+        (
+            "mysql",
+            "SELECT DISTINCT region_code FROM orders WHERE LOWER(CAST(region_code AS CHAR)) LIKE ? ESCAPE '\\\\' LIMIT ?",
+        ),
+        (
+            "doris",
+            "SELECT DISTINCT region_code FROM orders WHERE LOWER(CAST(region_code AS VARCHAR)) LIKE ? ESCAPE '\\\\' LIMIT ?",
+        ),
+    ],
+)
+def test_validate_accepts_distinct_lower_cast_like_escape_across_dialects(
+    dialect: str, sql: str
+) -> None:
+    read_dialect = "postgres" if dialect == "postgresql" else dialect
+    ast = sqlglot.parse_one(sql, read=read_dialect)
+    assert ASTGuard().validate(ast, dialect=dialect) is ast  # type: ignore[arg-type]

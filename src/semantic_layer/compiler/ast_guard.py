@@ -23,7 +23,7 @@ _ALLOWED_NODE_NAMES: Final[frozenset[str]] = frozenset(
         "Coalesce", "Concat", "CTE", "CurrentDate", "CurrentDatetime", "CurrentTime",
         "CurrentTimestamp", "CurrentTimestampLTZ", "CurrentTimezone", "DataType", "DateAdd",
         "DateDiff", "DateFormat", "DateSub", "DateTrunc", "DatetimeAdd", "DatetimeDiff",
-        "DatetimeSub", "DatetimeTrunc", "Div", "EQ", "Except", "Extract", "False", "Floor",
+        "DatetimeSub", "DatetimeTrunc", "Div", "EQ", "Escape", "Except", "Extract", "False", "Floor",
         "From", "Func", "GTE", "GT", "Group", "If", "In", "Identifier", "Interval", "Is",
         "Join", "LE", "LT", "LTE", "Like", "Literal", "Localtime", "Localtimestamp", "Max", "Min", "Mul",
         "NEQ", "Neg", "Not", "Null", "Nullif", "Or", "Order", "Ordered", "Paren", "Select",
