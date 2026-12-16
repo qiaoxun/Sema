@@ -119,6 +119,10 @@ class DomainIRCache:
     def get(self, domain: str) -> DomainSnapshot | None:
         return self._domains.get(domain)
 
+    def snapshots(self) -> dict[str, DomainSnapshot]:
+        """Return a shallow snapshot mapping of currently cached domains."""
+        return dict(self._domains)
+
     async def warm_up(self) -> None:
         snapshots = await self._store.fetch_all_published()
         self._domains = {snap.domain: snap for snap in snapshots}
