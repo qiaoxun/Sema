@@ -370,67 +370,72 @@ class EnumLookupService:
         adapter, dialect, grants = await self._adapter_resolver.resolve_adapter(
             domain_ir.datasource
         )
-        compiled = self._compile_live_lookup_query(
-            domain_ir=domain_ir,
-            entity_key=entity_key,
-            entity_ir=entity_ir,
-            dim=dim,
-            keyword=keyword,
-            limit=limit,
-            dialect=dialect,
-            caller=caller,
-        )
-
-        if self._rate_limiter is not None:
-            rate_key = f"{caller.tenant_id}:{domain_ir.datasource}:{caller.user_id}"
-            try:
-                await self._rate_limiter.consume(rate_key)
-            except RateLimitExceeded as exc:
-                raise_validation_error(
-                    "RATE_LIMITED",
-                    "Live dimension value lookup rate limit exceeded.",
-                    http_status=429,
-                    retryable_by_agent=True,
-                    details={"retry_after_sec": round(exc.retry_after_sec, 3)},
-                    suggested_fix=(
-                        f"Wait {exc.retry_after_sec:.1f}s before retrying or use a cached/dictionary value."
-                    ),
-                )
-
         try:
-            result = await self._query_executor.execute(compiled, adapter, grants=grants)
-        except QueryTimeoutError as exc:
-            raise_validation_error(
-                "QUERY_TIMEOUT",
-                "Live dimension value lookup timed out.",
-                http_status=504,
-                retryable_by_agent=True,
-                details={"entity": entity_ir.name, "dimension": dim.name},
-                suggested_fix="Provide a more specific keyword or rely on cached enum values.",
+            compiled = self._compile_live_lookup_query(
+                domain_ir=domain_ir,
+                entity_key=entity_key,
+                entity_ir=entity_ir,
+                dim=dim,
+                keyword=keyword,
+                limit=limit,
+                dialect=dialect,
+                caller=caller,
             )
-            raise AssertionError("unreachable") from exc
-        except ReadOnlyViolation as exc:
-            raise_validation_error(
-                "WAREHOUSE_EXECUTION_ERROR",
-                "Datasource credentials failed read-only execution validation.",
-                http_status=502,
-                retryable_by_agent=False,
-                details={"datasource": domain_ir.datasource, "error_type": type(exc).__name__},
-                suggested_fix="Contact an administrator to verify datasource privileges.",
-            )
-            raise AssertionError("unreachable") from exc
-        except DSLValidationError:
-            raise
-        except Exception as exc:
-            raise_validation_error(
-                "WAREHOUSE_EXECUTION_ERROR",
-                "Live dimension value lookup failed due to a warehouse execution error.",
-                http_status=502,
-                retryable_by_agent=True,
-                details={"datasource": domain_ir.datasource, "error_type": type(exc).__name__},
-                suggested_fix="Retry with a narrower keyword or contact an administrator.",
-            )
-            raise AssertionError("unreachable") from exc
+
+            if self._rate_limiter is not None:
+                rate_key = f"{caller.tenant_id}:{domain_ir.datasource}:{caller.user_id}"
+                try:
+                    await self._rate_limiter.consume(rate_key)
+                except RateLimitExceeded as exc:
+                    raise_validation_error(
+                        "RATE_LIMITED",
+                        "Live dimension value lookup rate limit exceeded.",
+                        http_status=429,
+                        retryable_by_agent=True,
+                        details={"retry_after_sec": round(exc.retry_after_sec, 3)},
+                        suggested_fix=(
+                            f"Wait {exc.retry_after_sec:.1f}s before retrying or use a cached/dictionary value."
+                        ),
+                    )
+
+            try:
+                result = await self._query_executor.execute(compiled, adapter, grants=grants)
+            except QueryTimeoutError as exc:
+                raise_validation_error(
+                    "QUERY_TIMEOUT",
+                    "Live dimension value lookup timed out.",
+                    http_status=504,
+                    retryable_by_agent=True,
+                    details={"entity": entity_ir.name, "dimension": dim.name},
+                    suggested_fix="Provide a more specific keyword or rely on cached enum values.",
+                )
+                raise AssertionError("unreachable") from exc
+            except ReadOnlyViolation as exc:
+                raise_validation_error(
+                    "WAREHOUSE_EXECUTION_ERROR",
+                    "Datasource credentials failed read-only execution validation.",
+                    http_status=502,
+                    retryable_by_agent=False,
+                    details={"datasource": domain_ir.datasource, "error_type": type(exc).__name__},
+                    suggested_fix="Contact an administrator to verify datasource privileges.",
+                )
+                raise AssertionError("unreachable") from exc
+            except DSLValidationError:
+                raise
+            except Exception as exc:
+                raise_validation_error(
+                    "WAREHOUSE_EXECUTION_ERROR",
+                    "Live dimension value lookup failed due to a warehouse execution error.",
+                    http_status=502,
+                    retryable_by_agent=True,
+                    details={"datasource": domain_ir.datasource, "error_type": type(exc).__name__},
+                    suggested_fix="Retry with a narrower keyword or contact an administrator.",
+                )
+                raise AssertionError("unreachable") from exc
+        finally:
+            release = getattr(adapter, "release", None)
+            if release is not None:
+                await release()
 
         has_keyword = bool(keyword.strip())
         live_items: list[EnumMatchItem] = []

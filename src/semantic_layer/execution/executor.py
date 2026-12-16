@@ -167,53 +167,58 @@ class QueryExecutor:
         limit = compiled_query.effective_limit
         if not 1 <= limit <= SYSTEM_MAX_LIMIT:
             raise ValueError("effective_limit must be between 1 and 5000")
-        readonly_enabled = (
-            self.strict_readonly
-            if strict_readonly_check_enabled is None
-            else strict_readonly_check_enabled
-        )
-        if readonly_enabled:
-            if grants is not None:
-                strict_readonly_check(grants)
-            else:
-                grant_getter = getattr(adapter, "get_grants", None)
-                if grant_getter is None:
-                    raise ReadOnlyViolation(
-                        "Strict read-only execution requires grants or an adapter privilege check"
-                    )
-                strict_readonly_check(await grant_getter())
-
-        backend_id = await self._backend_id(adapter, compiled_query.dialect)
-        await self._configure_timeout(compiled_query.dialect, adapter)
         try:
-            raw_rows = await asyncio.wait_for(
-                self._run_query(compiled_query, adapter),
-                timeout=self.query_timeout_seconds + 1.0,
+            readonly_enabled = (
+                self.strict_readonly
+                if strict_readonly_check_enabled is None
+                else strict_readonly_check_enabled
             )
-        except TimeoutError as exc:
-            await self._cancel_best_effort(compiled_query.dialect, adapter, backend_id)
-            raise QueryTimeoutError() from exc
-        except asyncio.CancelledError:
-            await self._cancel_best_effort(compiled_query.dialect, adapter, backend_id)
-            raise
-        except Exception as exc:
-            if not _is_database_timeout(exc):
-                raise
-            await self._cancel_best_effort(compiled_query.dialect, adapter, backend_id)
-            raise QueryTimeoutError() from exc
+            if readonly_enabled:
+                if grants is not None:
+                    strict_readonly_check(grants)
+                else:
+                    grant_getter = getattr(adapter, "get_grants", None)
+                    if grant_getter is None:
+                        raise ReadOnlyViolation(
+                            "Strict read-only execution requires grants or an adapter privilege check"
+                        )
+                    strict_readonly_check(await grant_getter())
 
-        formatted = ResultFormatter(limit, self.max_payload_bytes).format(
-            _rows_from_result(raw_rows)
-        )
-        execution_metadata = {
-            "backend_id": backend_id,
-            "effective_limit": limit,
-            "requested_rows": len(formatted["rows"]),
-        }
-        formatted["execution_metadata"] = execution_metadata
-        # Keep the short alias for existing response consumers.
-        formatted["metadata"] = execution_metadata
-        return formatted
+            backend_id = await self._backend_id(adapter, compiled_query.dialect)
+            await self._configure_timeout(compiled_query.dialect, adapter)
+            try:
+                raw_rows = await asyncio.wait_for(
+                    self._run_query(compiled_query, adapter),
+                    timeout=self.query_timeout_seconds + 1.0,
+                )
+            except TimeoutError as exc:
+                await self._cancel_best_effort(compiled_query.dialect, adapter, backend_id)
+                raise QueryTimeoutError() from exc
+            except asyncio.CancelledError:
+                await self._cancel_best_effort(compiled_query.dialect, adapter, backend_id)
+                raise
+            except Exception as exc:
+                if not _is_database_timeout(exc):
+                    raise
+                await self._cancel_best_effort(compiled_query.dialect, adapter, backend_id)
+                raise QueryTimeoutError() from exc
+
+            formatted = ResultFormatter(limit, self.max_payload_bytes).format(
+                _rows_from_result(raw_rows)
+            )
+            execution_metadata = {
+                "backend_id": backend_id,
+                "effective_limit": limit,
+                "requested_rows": len(formatted["rows"]),
+            }
+            formatted["execution_metadata"] = execution_metadata
+            # Keep the short alias for existing response consumers.
+            formatted["metadata"] = execution_metadata
+            return formatted
+        finally:
+            release = getattr(adapter, "release", None)
+            if release is not None:
+                await release()
 
     async def _run_query(self, query: CompiledQuery, adapter: AsyncSQLAdapter) -> Any:
         return await adapter.execute(query.sql, query.bind_params)
