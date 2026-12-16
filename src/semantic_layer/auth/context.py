@@ -185,6 +185,12 @@ def verify_jwt_token(
     return _claims_to_context(claims, settings, incoming_trace_id)
 
 
+def _decode_b64(value: str) -> bytes:
+    normalized = value.replace("-", "+").replace("_", "/")
+    padded = normalized + "=" * (-len(normalized) % 4)
+    return base64.b64decode(padded.encode("ascii"), validate=True)
+
+
 def verify_hmac_headers(
     headers: Any,
     settings: Settings,
@@ -226,12 +232,8 @@ def verify_hmac_headers(
         ):
             supplied = bytes.fromhex(signature)
         else:
-            # Both RFC 4648 alphabets are accepted, but neither may decode to a
-            # truncated or extended digest.
-            padded = signature + "=" * (-len(signature) % 4)
-            supplied = base64.b64decode(
-                padded.encode("ascii"), altchars=b"-_", validate=True
-            )
+            # Accept both standard and URL-safe RFC 4648 base64 digests.
+            supplied = _decode_b64(signature)
     except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
         raise AuthError("Invalid HMAC signature") from exc
     if len(supplied) != hashlib.sha256().digest_size:
@@ -240,10 +242,11 @@ def verify_hmac_headers(
         raise AuthError("Invalid HMAC signature")
 
     try:
-        import json
-
-        claims = json.loads(raw_json_bytes)
-    except (UnicodeDecodeError, ValueError) as exc:
+        payload_bytes = raw_json_bytes
+        if not encoded.lstrip().startswith("{"):
+            payload_bytes = _decode_b64(encoded)
+        claims = json.loads(payload_bytes)
+    except (binascii.Error, UnicodeDecodeError, UnicodeEncodeError, ValueError) as exc:
         raise AuthError("Invalid HMAC auth context") from exc
     if not isinstance(claims, dict):
         raise AuthError("Invalid HMAC auth context")

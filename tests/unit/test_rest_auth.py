@@ -86,6 +86,7 @@ def test_verified_rest_caller_is_available_to_downstream_services() -> None:
     assert get_current_caller() is None
 
 
+def test_agent_and_admin_ping_accept_valid_bearer_token() -> None:
     client = _client()
     headers = {"Authorization": f"Bearer {_token()}"}
 

@@ -70,6 +70,7 @@ def test_validate_rejects_unknown_generated_function() -> None:
         ASTGuard().validate(ast)
 
 
+def test_validate_accepts_select_cte_and_union() -> None:
     for sql in (
         "SELECT COUNT(*) FROM orders",
         "WITH base AS (SELECT id FROM orders) SELECT id FROM base",
@@ -187,6 +188,7 @@ def test_validate_accepts_all_dsl_filter_operator_ast_nodes(sql: str) -> None:
     assert ASTGuard().validate(ast, dialect="postgresql") is ast
 
 
+def test_validate_rejects_unknown_fn_with_placeholder() -> None:
     ast = sqlglot.parse_one("SELECT unknown_fn(id) FROM orders WHERE id = ?")
     with pytest.raises(DSLValidationError) as exc_info:
         ASTGuard().validate(ast)
@@ -230,4 +232,7 @@ def test_virtual_view_requires_rls_columns_and_rejects_catalogs_and_hints() -> N
 def test_virtual_view_select_star_satisfies_rls_projection() -> None:
     assert validate_virtual_view_sql(
         "SELECT * FROM orders", dialect="postgresql", required_rls_columns={"tenant_id"}
+    )
+    assert validate_virtual_view_sql(
+        "SELECT o.* FROM orders AS o", dialect="postgresql", required_rls_columns={"tenant_id"}
     )

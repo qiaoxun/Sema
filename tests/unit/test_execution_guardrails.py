@@ -69,6 +69,7 @@ def test_formatter_first_row_never_exceeds_multibyte_budget() -> None:
     assert len(json.dumps(result["rows"][0], ensure_ascii=False, separators=(",", ":")).encode()) <= budget
 
 
+def test_redact_sql_response_masks_sql_fields() -> None:
     payload = {"sql": "SELECT secret", "data": [{"lineage_sql": "SELECT secret"}]}
     assert redact_sql_response(payload, can_view_compiled_sql=False) == {
         "sql": "[redacted]",
@@ -102,6 +103,8 @@ def test_strict_readonly_check_rejects_mutating_or_admin_grants(grant: str) -> N
 
 def test_strict_readonly_check_allows_read_grants() -> None:
     strict_readonly_check(["SELECT", "USAGE"])
+    strict_readonly_check(["GRANT SELECT ON analytics.user_profile TO 'ro'@'%'"])
+    strict_readonly_check(["GRANT SELECT ON sales.superstore TO 'ro'@'%'"])
 
 
 @dataclass
@@ -211,6 +214,8 @@ async def test_executor_preserves_timeout_when_cancellation_fails() -> None:
     assert exc_info.value.http_status == 504
 
 
+@pytest.mark.asyncio
+async def test_executor_handles_client_cancellation_without_backend_id() -> None:
     adapter = FakeAdapter("postgresql", [], timeout=True)
     adapter.get_backend_id = None  # type: ignore[method-assign]
     executor = QueryExecutor(query_timeout_seconds=10)
@@ -338,3 +343,26 @@ async def test_sql_redaction_middleware_serializes_hidden_and_visible_responses(
     assert json.loads(sent[-1]["body"]) == {
         "sql": "[redacted]", "lineage_sql": "[redacted]"
     }
+
+
+@pytest.mark.asyncio
+async def test_executor_fallback_cancel_formats_dialect_backend_id() -> None:
+    pg_calls: list[tuple[str, object]] = []
+
+    class FallbackPgAdapter:
+        async def execute(self, sql: str, params: object = ()) -> list[dict[str, object]]:
+            pg_calls.append((sql, params))
+            return []
+
+    await QueryExecutor()._cancel("postgresql", FallbackPgAdapter(), "42")
+    assert pg_calls == [("SELECT pg_cancel_backend(%s)", (42,))]
+
+    mysql_calls: list[tuple[str, object]] = []
+
+    class FallbackMysqlAdapter:
+        async def execute(self, sql: str, params: object = ()) -> list[dict[str, object]]:
+            mysql_calls.append((sql, params))
+            return []
+
+    await QueryExecutor()._cancel("mysql", FallbackMysqlAdapter(), "84")
+    assert mysql_calls == [("KILL QUERY 84", ())]

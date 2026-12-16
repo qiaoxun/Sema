@@ -254,7 +254,10 @@ def _projected_output_names(select: exp.Select) -> set[str]:
         elif isinstance(expression, exp.Alias):
             projected.add(expression.alias_or_name.lower())
         elif isinstance(expression, exp.Column):
-            projected.add(expression.name.lower())
+            if isinstance(expression.this, exp.Star):
+                projected.add("*")
+            else:
+                projected.add(expression.name.lower())
     return projected
 
 

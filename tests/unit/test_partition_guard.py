@@ -185,6 +185,7 @@ def test_partition_guard_copies_plan_without_required_partition() -> None:
     assert output.join_plan is not original.join_plan
 
 
+def test_partition_guard_copies_plan_when_unbounded_allowed() -> None:
     ir = _ir()
     original = GrainSubPlan(
         entity_key="orders",
@@ -360,3 +361,61 @@ def test_partition_guard_uses_injectable_clock_for_future_cap() -> None:
         _ir(assume_no_future=True),
     )
     assert "2026-02-11" in result.sql
+
+
+def test_partition_guard_rejects_unrelated_root_date_dimension() -> None:
+    bundle = DomainBundle.model_validate({
+        "version": "1",
+        "domain": "sales",
+        "datasource": "warehouse",
+        "entities": [{
+            "name": "orders",
+            "primary_key": "id",
+            "physical_source": {
+                "table": "fact.orders",
+                "partition": {
+                    "column": "dt",
+                    "dimension": "dt",
+                    "physical_format": "date",
+                    "require_filter": True,
+                    "max_range_days": 30,
+                },
+            },
+            "measures": [{"name": "amount", "column": "amount", "type": "decimal"}],
+            "dimensions": [
+                {"name": "dt", "column": "dt", "type": "date"},
+                {"name": "shipped_at", "column": "shipped_at", "type": "datetime"},
+            ],
+        }],
+        "metrics": [{"name": "amount", "type": "atomic", "entity": "orders", "expression": "SUM(amount)"}],
+    })
+    ir = build_domain_ir(bundle)
+
+    with pytest.raises(DSLValidationError) as exc_info:
+        CompilerPipeline().compile(
+            SemanticQueryDSL(
+                metrics=["amount"],
+                filters=[
+                    FilterConditionDSL(
+                        field="orders.shipped_at",
+                        operator="between",
+                        value=["2026-01-01", "2026-01-05"],
+                    )
+                ],
+            ),
+            ir,
+        )
+    assert exc_info.value.error.error_code == "MISSING_PARTITION_FILTER"
+
+    with pytest.raises(DSLValidationError) as time_exc:
+        CompilerPipeline().compile(
+            SemanticQueryDSL(
+                metrics=["amount"],
+                time_dimension=TimeDimensionDSL(
+                    name="orders.shipped_at",
+                    date_range=["2026-01-01", "2026-01-05"],
+                ),
+            ),
+            ir,
+        )
+    assert time_exc.value.error.error_code == "MISSING_PARTITION_FILTER"

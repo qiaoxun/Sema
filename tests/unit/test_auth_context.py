@@ -126,6 +126,29 @@ def test_hmac_context_uses_raw_json_and_has_trace_id() -> None:
     assert context.trace_id.startswith("tr_")
 
 
+def test_hmac_context_accepts_base64_json_payload() -> None:
+    import base64
+
+    config = settings(hmac_secret=HMAC_SECRET)
+    timestamp = str(time.time())
+    claims_json = json.dumps(
+        {"tenant_id": "tenant-b64", "sub": "user-b64", "exp": time.time() + 300},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    encoded_b64 = base64.b64encode(claims_json).decode("ascii")
+    signature = hmac.new(
+        HMAC_SECRET.encode(), f"{timestamp}.{encoded_b64}".encode(), hashlib.sha256
+    ).hexdigest()
+
+    context = verify_hmac_headers(
+        {"X-SL-Auth-Context": encoded_b64, "X-SL-Signature": signature, "X-SL-Timestamp": timestamp},
+        config,
+    )
+
+    assert context.tenant_id == "tenant-b64"
+    assert context.user_id == "user-b64"
+
+
 def test_hmac_requires_unexpired_exp_claim() -> None:
     config = settings(hmac_secret=HMAC_SECRET)
     timestamp = "1000"

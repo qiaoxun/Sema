@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -63,36 +64,39 @@ class ExecutionMetadata:
     requested_rows: int
 
 
+_FORBIDDEN_GRANTS = (
+    "ALL PRIVILEGES",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "GRANT OPTION",
+    "ADMIN OPTION",
+    "SUPER",
+    "FILE",
+    "PROCESS",
+    "RELOAD",
+    "SHUTDOWN",
+    "REPLICATION",
+    "BYPASSRLS",
+    "CREATEROLE",
+    "CREATEDB",
+    "DBADMIN",
+    "SECURITYADMIN",
+    "SYSADMIN",
+    "ACCOUNTADMIN",
+)
+_FORBIDDEN_GRANTS_RE = re.compile(rf"\b(?:{'|'.join(_FORBIDDEN_GRANTS)})\b")
+
+
 def strict_readonly_check(grants: Iterable[str]) -> None:
     """Reject privileges that could mutate or administer the datasource."""
-    forbidden = (
-        "ALL PRIVILEGES",
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-        "CREATE",
-        "ALTER",
-        "DROP",
-        "TRUNCATE",
-        "GRANT OPTION",
-        "ADMIN OPTION",
-        "SUPER",
-        "FILE",
-        "PROCESS",
-        "RELOAD",
-        "SHUTDOWN",
-        "REPLICATION",
-        "BYPASSRLS",
-        "CREATEROLE",
-        "CREATEDB",
-        "DBADMIN",
-        "SECURITYADMIN",
-        "SYSADMIN",
-        "ACCOUNTADMIN",
-    )
     for grant in grants:
         normalized = str(grant).upper()
-        if any(token in normalized for token in forbidden):
+        if _FORBIDDEN_GRANTS_RE.search(normalized):
             raise ReadOnlyViolation("Datasource credentials are not read-only")
 
 
@@ -299,13 +303,16 @@ class QueryExecutor:
         if cancel is not None:
             await cancel(backend_id)
             return
-        statements = {
-            "postgresql": ("SELECT pg_cancel_backend(%s)", (backend_id,)),
-            "mysql": ("KILL QUERY %s", (backend_id,)),
-            "doris": ("KILL QUERY %s", (backend_id,)),
-        }
-        sql, params = statements[dialect]
-        await adapter.execute(sql, params)
+        if not backend_id.isdigit():
+            raise CancellationError(f"Invalid backend ID for {dialect} cancellation")
+        pid = int(backend_id)
+        if dialect == "postgresql":
+            await adapter.execute("SELECT pg_cancel_backend(%s)", (pid,))
+            return
+        if dialect in {"mysql", "doris"}:
+            await adapter.execute(f"KILL QUERY {pid}")
+            return
+        raise ValueError(f"Unsupported SQL dialect: {dialect!r}")
 
 
 __all__ = [

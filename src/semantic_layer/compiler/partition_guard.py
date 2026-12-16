@@ -118,22 +118,39 @@ class PartitionGuard:
         candidates: list[TimeInterval] = []
         time_spec = validated.time_spec
         if time_spec is not None and self._equi_joined(plan, time_spec, partition.column):
-            if time_spec.dimension.name == partition.dimension and time_spec.date_range:
+            if (
+                time_spec.entity_key == plan.entity_key
+                and time_spec.dimension.name == partition.dimension
+                and time_spec.date_range
+            ):
                 candidates.append(self._normalize(time_spec.date_range, domain_ir))
-            elif partition.derived_from and time_spec.dimension.name == partition.derived_from.dimension and time_spec.date_range:
+            elif (
+                time_spec.entity_key == plan.entity_key
+                and partition.derived_from
+                and time_spec.dimension.name == partition.derived_from.dimension
+                and time_spec.date_range
+            ):
                 candidates.append(self._derived(time_spec.date_range, partition, domain_ir))
-            elif self._is_date_dimension(time_spec) and time_spec.date_range:
+            elif (
+                time_spec.entity_key != plan.entity_key
+                and self._is_date_dimension(time_spec)
+                and time_spec.date_range
+            ):
                 candidates.append(self._normalize(time_spec.date_range, domain_ir))
 
         for flt in validated.where_filters:
             ref = flt.dimension_ref
             if ref is None or not self._equi_joined(plan, ref, partition.column):
                 continue
-            if ref.dimension.name == partition.dimension:
+            if ref.entity_key == plan.entity_key and ref.dimension.name == partition.dimension:
                 interval = self._filter_interval(flt, domain_ir)
                 if interval is not None:
                     candidates.append(interval)
-            elif partition.derived_from and ref.dimension.name == partition.derived_from.dimension:
+            elif (
+                ref.entity_key == plan.entity_key
+                and partition.derived_from
+                and ref.dimension.name == partition.derived_from.dimension
+            ):
                 interval = self._filter_interval(flt, domain_ir)
                 if interval is not None:
                     candidates.append(
@@ -143,7 +160,7 @@ class PartitionGuard:
                             partition.derived_from.buffer_days_after,
                         )
                     )
-            elif self._is_date_dimension(ref):
+            elif ref.entity_key != plan.entity_key and self._is_date_dimension(ref):
                 interval = self._filter_interval(flt, domain_ir)
                 if interval is not None:
                     candidates.append(interval)

@@ -311,6 +311,7 @@ def test_domain_ir_strict_rfc8259_json_round_trip() -> None:
     restored = DomainIR.from_dict(decoded)
 
     assert restored == sales_ir
+    assert restored.allowed_tenants == sales_ir.allowed_tenants
     restored_m2m = [e for e in restored.edges_from("sales_order") if e.name == "to_tags"]
     assert len(restored_m2m) == 1
     assert math.isinf(restored_m2m[0].weight)

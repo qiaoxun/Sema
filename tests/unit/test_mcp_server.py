@@ -254,6 +254,8 @@ async def test_sse_redaction_buffers_split_events() -> None:
     assert body.endswith(b"\n\n")
 
 
+@pytest.mark.asyncio
+async def test_rest_redaction_middleware_masks_sql_for_hidden_role() -> None:
     settings = _auth_settings()
     test_app = FastAPI()
     test_app.add_middleware(SqlRedactionMiddleware, settings=settings, rest_only=True)
@@ -285,6 +287,8 @@ async def test_sse_redaction_buffers_split_events() -> None:
     assert authorized_response.json()["sql"] == "DELETE FROM secret"
 
 
+@pytest.mark.asyncio
+async def test_mcp_http_rejects_untrusted_host_header() -> None:
     mcp = create_mcp_server()
     mcp_app = create_mcp_http_app(mcp, stateless_http=True, settings=_auth_settings())
     test_app = FastAPI()

@@ -125,6 +125,7 @@ def test_copy_preserves_partition_predicates_and_does_not_alias_them():
     assert output.partition_predicates[0] is not original.partition_predicates[0]
 
 
+def test_copy_isolates_join_plan_and_leaves():
     ir = _ir(policies=[{"name": "tenant", "column": "tenant_id", "context_key": "tenant_id"}])
     original = _plan(ir)
     output = RLSInjector().inject(
@@ -137,6 +138,8 @@ def test_copy_preserves_partition_predicates_and_does_not_alias_them():
     assert output.join_plan.root is not original.join_plan.root
     assert output.leaf_metrics is not original.leaf_metrics
 
+
+def test_allowed_tenants_rejects_mismatched_case():
     ir = _ir(allowed_tenants=("Tenant-A",))
     with pytest.raises(DSLValidationError) as exc:
         RLSInjector().inject(grain_plans=[], domain_ir=ir, bind_ctx=BindContext(), caller_context={"tenant_id": "tenant-a"})
