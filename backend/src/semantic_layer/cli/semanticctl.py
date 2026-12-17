@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+import os
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
 import httpx
+import jwt
 import typer
 
 from semantic_layer.auth.crypto import CredentialCipher
@@ -129,6 +132,82 @@ def _write_exported_bundle(out: Path, files: dict[str, str]) -> None:
         target = base_dir / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+
+
+def _split_cli_items(values: Sequence[str] | None) -> list[str]:
+    if not values:
+        return []
+    parsed: list[str] = []
+    for raw in values:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                parsed.append(cleaned)
+    return parsed
+
+
+@app.command("dev-token")
+def dev_token(
+    tenant_id: Annotated[
+        str,
+        typer.Option("--tenant-id", help="Tenant ID claim"),
+    ] = "default",
+    user_id: Annotated[
+        str,
+        typer.Option("--user-id", help="User ID (sub) claim"),
+    ] = "dev-admin",
+    roles: Annotated[
+        list[str] | None,
+        typer.Option("--roles", help="Caller role(s), repeatable or comma-separated"),
+    ] = None,
+    org_scopes: Annotated[
+        list[str] | None,
+        typer.Option("--org-scopes", help="Org scope(s), repeatable or comma-separated"),
+    ] = None,
+    ttl_sec: Annotated[
+        int,
+        typer.Option("--ttl-sec", min=1, help="Token lifetime in seconds"),
+    ] = 3600,
+    secret: Annotated[
+        str | None,
+        typer.Option(
+            "--secret",
+            envvar="SL_JWT_SECRET",
+            help="HS256 signing secret (or SL_JWT_SECRET)",
+        ),
+    ] = None,
+) -> None:
+    """Mint a signed HS256 development JWT compatible with verify_jwt_token."""
+    clean_tenant = tenant_id.strip()
+    clean_user = user_id.strip()
+    if not clean_tenant or not clean_user:
+        typer.echo("--tenant-id and --user-id must not be empty.", err=True)
+        raise typer.Exit(code=1)
+
+    resolved_secret = secret if secret is not None else os.environ.get("SL_JWT_SECRET")
+    if not resolved_secret or not resolved_secret.strip():
+        typer.echo("Missing JWT secret: pass --secret or set SL_JWT_SECRET.", err=True)
+        raise typer.Exit(code=1)
+    if len(resolved_secret.encode("utf-8")) < 32:
+        typer.echo(
+            "JWT secret must contain at least 32 UTF-8 bytes for HS256.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    now = int(time.time())
+    parsed_roles = ["admin"] if roles is None else _split_cli_items(roles)
+    parsed_scopes = _split_cli_items(org_scopes)
+    claims = {
+        "tenant_id": clean_tenant,
+        "sub": clean_user,
+        "roles": parsed_roles,
+        "org_scopes": parsed_scopes,
+        "iat": now,
+        "exp": now + ttl_sec,
+    }
+    token = jwt.encode(claims, resolved_secret, algorithm="HS256")
+    typer.echo(token)
 
 
 @app.command()

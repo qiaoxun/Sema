@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -49,6 +50,12 @@ class CrawledTableSnapshot(BaseModel):
     table_comment: str | None = None
     columns_json: list[CrawledColumnSpec] = Field(default_factory=list)
     partition_info: dict[str, Any] | None = None
+
+
+class StoredTableSnapshot(CrawledTableSnapshot):
+    """Persisted physical table snapshot including crawl timestamp."""
+
+    crawled_at: datetime | None = None
 
 
 def _validate_identifier(value: str, *, kind: str) -> str:
@@ -181,6 +188,59 @@ class SchemaCrawler:
             "tables_crawled": len(snapshots),
             "snapshots": [snap.model_dump(mode="json") for snap in snapshots],
         }
+
+    async def list_snapshots(
+        self,
+        datasource_id: UUID,
+        *,
+        schema_name: str | None = None,
+    ) -> list[StoredTableSnapshot]:
+        """Return persisted table snapshots for a datasource ordered by schema_name, table_name."""
+        ds_id = datasource_id if isinstance(datasource_id, UUID) else UUID(str(datasource_id))
+        clean_schema = schema_name.strip() if schema_name is not None else None
+        if clean_schema:
+            sql = """
+            SELECT schema_name, table_name, table_comment, columns_json, partition_info, crawled_at
+            FROM schema_snapshots
+            WHERE datasource_id = %s AND schema_name = %s
+            ORDER BY schema_name, table_name
+            """
+            params: tuple[Any, ...] = (ds_id, clean_schema)
+        else:
+            sql = """
+            SELECT schema_name, table_name, table_comment, columns_json, partition_info, crawled_at
+            FROM schema_snapshots
+            WHERE datasource_id = %s
+            ORDER BY schema_name, table_name
+            """
+            params = (ds_id,)
+
+        async with self._meta_db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(sql, params)
+            rows = await cur.fetchall()
+
+        results: list[StoredTableSnapshot] = []
+        for row in rows:
+            raw_cols = row[3]
+            if isinstance(raw_cols, str):
+                raw_cols = json.loads(raw_cols)
+            cols = [CrawledColumnSpec.model_validate(col) for col in (raw_cols or ())]
+
+            raw_part = row[4]
+            if isinstance(raw_part, str):
+                raw_part = json.loads(raw_part)
+
+            results.append(
+                StoredTableSnapshot(
+                    schema_name=str(row[0]),
+                    table_name=str(row[1]),
+                    table_comment=row[2],
+                    columns_json=cols,
+                    partition_info=dict(raw_part) if isinstance(raw_part, Mapping) else None,
+                    crawled_at=row[5],
+                )
+            )
+        return results
 
     async def _crawl_warehouse(
         self,
@@ -518,4 +578,5 @@ __all__ = [
     "CrawledColumnSpec",
     "CrawledTableSnapshot",
     "SchemaCrawler",
+    "StoredTableSnapshot",
 ]

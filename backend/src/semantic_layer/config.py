@@ -4,6 +4,32 @@ from typing import Annotated, Any, Self
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+_DEFAULT_CORS_ALLOWED_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+)
+
+
+def parse_string_list(value: Any) -> tuple[str, ...]:
+    """Parse a comma-separated string, JSON array string, or sequence of strings into a tuple."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return ()
+        if stripped.startswith("["):
+            try:
+                value = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError("list setting contains invalid JSON") from exc
+        else:
+            value = stripped.split(",")
+    if isinstance(value, (tuple, list)):
+        if any(not isinstance(item, str) for item in value):
+            raise ValueError("list setting must contain only strings")
+        return tuple(item.strip() for item in value if item.strip())
+    raise ValueError("list setting must be comma-separated strings or a string list")
+
 
 class Settings(BaseSettings):
     """Application configuration loaded from SL_* environment variables."""
@@ -75,31 +101,19 @@ class Settings(BaseSettings):
     jwt_audience: str | None = None
     strict_readonly_check: bool = True
 
+    cors_allowed_origins: Annotated[tuple[str, ...], NoDecode] = _DEFAULT_CORS_ALLOWED_ORIGINS
+
     @field_validator(
         "unbounded_scan_roles",
         "hide_sql_roles",
         "admin_roles",
         "platform_admin_roles",
+        "cors_allowed_origins",
         mode="before",
     )
     @classmethod
     def parse_role_list(cls, value: Any) -> tuple[str, ...]:
-        if isinstance(value, str):
-            stripped = value.strip()
-            if not stripped:
-                return ()
-            if stripped.startswith("["):
-                try:
-                    value = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise ValueError("role settings contain invalid JSON") from exc
-            else:
-                value = stripped.split(",")
-        if isinstance(value, (tuple, list)):
-            if any(not isinstance(role, str) for role in value):
-                raise ValueError("role settings must contain only strings")
-            return tuple(role.strip() for role in value if role.strip())
-        raise ValueError("role settings must be comma-separated strings or string lists")
+        return parse_string_list(value)
 
     @model_validator(mode="after")
     def validate_jwt_configuration(self) -> Self:
@@ -164,6 +178,12 @@ class _TransportSettings(BaseSettings):
         ]
     )
     mcp_allowed_origins: list[str] = Field(default_factory=list)
+    cors_allowed_origins: Annotated[tuple[str, ...], NoDecode] = _DEFAULT_CORS_ALLOWED_ORIGINS
+
+    @field_validator("cors_allowed_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: Any) -> tuple[str, ...]:
+        return parse_string_list(value)
 
 
 def resolve_mcp_transport_settings() -> tuple[list[str], list[str]]:
@@ -178,3 +198,8 @@ def resolve_mcp_transport_settings() -> tuple[list[str], list[str]]:
 def resolve_mcp_stateless_http() -> bool:
     """Resolve the MCP stateless HTTP setting without validating app secrets."""
     return _TransportSettings().mcp_stateless_http
+
+
+def resolve_cors_allowed_origins() -> tuple[str, ...]:
+    """Resolve CORS allowed origins without validating app secrets."""
+    return _TransportSettings().cors_allowed_origins

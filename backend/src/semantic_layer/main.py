@@ -3,10 +3,12 @@ from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI, Response
+from fastapi.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from semantic_layer.api.admin_router import router as admin_router
 from semantic_layer.api.agent_router import router as agent_router
+from semantic_layer.api.auth_router import router as auth_router
 from semantic_layer.api.health import build_health_router
 from semantic_layer.api.mcp_server import (
     SqlRedactionMiddleware,
@@ -16,7 +18,7 @@ from semantic_layer.api.mcp_server import (
 from semantic_layer.auth.crypto import CredentialCipher
 from semantic_layer.compiler.pipeline import CompilerPipeline
 from semantic_layer.compute import ComputeExecutor
-from semantic_layer.config import Settings
+from semantic_layer.config import Settings, resolve_cors_allowed_origins
 from semantic_layer.execution.executor import QueryExecutor
 from semantic_layer.execution.pool_manager import DatasourcePoolManager
 from semantic_layer.observability import (
@@ -244,13 +246,27 @@ def create_app(
     if agent_service is not None:
         application.state.agent_service = agent_service
 
+    cors_origins = list(
+        settings.cors_allowed_origins
+        if settings is not None
+        else resolve_cors_allowed_origins()
+    )
     application.add_middleware(
         SqlRedactionMiddleware,
         settings=settings,
         rest_only=True,
     )
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Trace-Id"],
+    )
     application.add_middleware(TraceIdMiddleware)
     application.include_router(build_health_router())
+    application.include_router(auth_router)
     application.include_router(agent_router)
     application.include_router(admin_router)
     application.add_route(

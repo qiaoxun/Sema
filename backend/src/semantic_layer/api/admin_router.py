@@ -25,6 +25,7 @@ from semantic_layer.execution.pool_manager import (
 )
 from semantic_layer.service.agent_service import AuditStatus
 from semantic_layer.storage.audit import AuditQueryFilter, AuditQueryPage
+from semantic_layer.storage.crawler import StoredTableSnapshot
 from semantic_layer.storage.datasources import (
     DatasourceCreateInput,
     DatasourcePublic,
@@ -33,6 +34,8 @@ from semantic_layer.storage.datasources import (
 )
 from semantic_layer.storage.publisher import (
     DomainNotFoundError,
+    DomainSummary,
+    ModelVersionSummary,
     PublishDatasourceNotFoundError,
     PublishResult,
     PublishValidationError,
@@ -362,6 +365,82 @@ async def crawl_datasource(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={
                 "error_code": "INVALID_CRAWL_REQUEST",
+                "message": str(exc),
+            },
+        ) from exc
+
+
+@router.get(
+    "/datasources/{datasource_id}/snapshots",
+    response_model=list[StoredTableSnapshot],
+)
+async def list_datasource_snapshots(
+    datasource_id: UUID,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+    schema_name: str | None = None,
+) -> list[StoredTableSnapshot]:
+    """List persisted crawled table snapshots for a datasource."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    datasource_store = _require_service(request, "datasource_store", "Datasource store")
+    schema_crawler = _require_service(request, "schema_crawler", "Schema crawler")
+
+    record = await _get_datasource_or_404(datasource_store, datasource_id)
+    assert_tenant_access(caller, record.tenant_id, settings=settings)
+
+    return await schema_crawler.list_snapshots(datasource_id, schema_name=schema_name)
+
+
+@router.get("/models", response_model=list[DomainSummary])
+async def list_models(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> list[DomainSummary]:
+    """List semantic domains visible to the caller's tenant (or all for platform admins)."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+
+    if is_platform_admin(caller, settings):
+        return await model_publisher.list_domains()
+    return await model_publisher.list_domains(tenant_id=caller.tenant_id)
+
+
+@router.get("/models/{domain}/versions", response_model=list[ModelVersionSummary])
+async def list_model_versions(
+    domain: str,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> list[ModelVersionSummary]:
+    """List version metadata history for a semantic domain with tenant isolation."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+
+    if not is_platform_admin(caller, settings):
+        domains = await model_publisher.list_domains()
+        matched = next((item for item in domains if item.domain == domain), None)
+        if matched is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "error_code": "DOMAIN_NOT_FOUND",
+                    "message": f"Domain '{domain}' was not found.",
+                },
+            )
+        if matched.tenant_id is not None or matched.allowed_tenants:
+            assert_tenant_access(
+                caller,
+                matched.tenant_id,
+                settings=settings,
+                allowed_tenants=matched.allowed_tenants,
+            )
+
+    try:
+        return await model_publisher.list_versions(domain)
+    except DomainNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error_code": "DOMAIN_NOT_FOUND",
                 "message": str(exc),
             },
         ) from exc

@@ -68,7 +68,10 @@ def redact_sql_response(payload: Any, *, can_view_compiled_sql: bool) -> Any:
         redacted: dict[Any, Any] = {}
         for key, value in payload.items():
             key_name = str(key).lower()
-            if key_name in _SQL_RESPONSE_KEYS or key_name.endswith("_sql") or (
+            if (
+                not isinstance(value, bool)
+                and (key_name in _SQL_RESPONSE_KEYS or key_name.endswith("_sql"))
+            ) or (
                 key_name in _SQL_ERROR_KEYS
                 and isinstance(value, str)
                 and _looks_like_sql(value)

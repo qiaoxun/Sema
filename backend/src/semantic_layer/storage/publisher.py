@@ -4,6 +4,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any
 from uuid import UUID
@@ -70,6 +71,47 @@ class PublishResult(BaseModel):
     checksum_sha256: str
     assets_indexed: int
     warnings: list[str] = Field(default_factory=list)
+
+
+class DomainSummary(BaseModel):
+    """Summary metadata for a registered or published semantic domain."""
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: str
+    display_name: str | None = None
+    tenant_id: str | None = None
+    datasource_id: UUID
+    datasource_name: str | None = None
+    published_version_id: UUID | None = None
+    version_num: int | None = None
+    checksum_sha256: str | None = None
+    allowed_tenants: list[str] = Field(default_factory=list)
+    updated_at: datetime | None = None
+
+
+class ModelVersionSummary(BaseModel):
+    """Version history metadata entry for a semantic domain."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: UUID
+    version_num: int
+    status: str
+    checksum_sha256: str
+    created_by: str
+    published_at: datetime | None = None
+    created_at: datetime | None = None
+
+
+def _domain_visible_to_tenant(
+    domain_tenant_id: str | None,
+    allowed_tenants: Sequence[str],
+    tenant_id: str,
+) -> bool:
+    if domain_tenant_id is not None:
+        return domain_tenant_id == tenant_id
+    return not allowed_tenants or tenant_id in allowed_tenants
 
 
 def _normalize_bundle_path(raw_path: str) -> str:
@@ -529,10 +571,128 @@ class ModelPublisher:
             "files": files,
         }
 
+    async def list_domains(self, *, tenant_id: str | None = None) -> list[DomainSummary]:
+        """List registered domains with published metadata, optionally scoped to a tenant."""
+        base_sql = """
+        SELECT
+            d.name,
+            d.display_name,
+            d.tenant_id,
+            d.datasource_id,
+            ds.name AS datasource_name,
+            d.published_version_id,
+            mv.version_num,
+            mv.checksum_sha256,
+            mv.compiled_ir,
+            d.updated_at
+        FROM domains d
+        LEFT JOIN datasources ds ON ds.id = d.datasource_id
+        LEFT JOIN model_versions mv ON mv.id = d.published_version_id
+        """
+        if tenant_id is not None:
+            sql = (
+                base_sql
+                + """
+                WHERE (
+                    d.tenant_id = %s
+                    OR (
+                        d.tenant_id IS NULL
+                        AND (
+                            COALESCE(jsonb_array_length(mv.compiled_ir -> 'allowed_tenants'), 0) = 0
+                            OR (mv.compiled_ir -> 'allowed_tenants') ? %s
+                        )
+                    )
+                )
+                ORDER BY d.name
+                """
+            )
+            params: tuple[Any, ...] = (tenant_id, tenant_id)
+        else:
+            sql = base_sql + "\nORDER BY d.name\n"
+            params = ()
+
+        async with self._db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(sql, params)
+            rows = await cur.fetchall()
+
+        summaries: list[DomainSummary] = []
+        for row in rows:
+            compiled_ir = row[8]
+            if isinstance(compiled_ir, str):
+                compiled_ir = json.loads(compiled_ir)
+            raw_allowed = (
+                compiled_ir.get("allowed_tenants", ())
+                if isinstance(compiled_ir, Mapping)
+                else ()
+            )
+            allowed_tenants = [
+                str(item) for item in raw_allowed if isinstance(item, str) and item
+            ]
+            summary = DomainSummary(
+                domain=str(row[0]),
+                display_name=row[1],
+                tenant_id=row[2],
+                datasource_id=row[3] if isinstance(row[3], UUID) else UUID(str(row[3])),
+                datasource_name=row[4],
+                published_version_id=(
+                    row[5]
+                    if row[5] is None or isinstance(row[5], UUID)
+                    else UUID(str(row[5]))
+                ),
+                version_num=int(row[6]) if row[6] is not None else None,
+                checksum_sha256=row[7],
+                allowed_tenants=allowed_tenants,
+                updated_at=row[9],
+            )
+            if tenant_id is not None and not _domain_visible_to_tenant(
+                summary.tenant_id, summary.allowed_tenants, tenant_id
+            ):
+                continue
+            summaries.append(summary)
+        return summaries
+
+    async def list_versions(self, domain: str) -> list[ModelVersionSummary]:
+        """Return version metadata history for a domain ordered newest-first."""
+        async with self._db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id FROM domains WHERE name = %s",
+                (domain,),
+            )
+            dom_row = await cur.fetchone()
+            if dom_row is None:
+                raise DomainNotFoundError(f"Domain '{domain}' was not found.")
+            domain_id = dom_row[0] if isinstance(dom_row[0], UUID) else UUID(str(dom_row[0]))
+
+            await cur.execute(
+                """
+                SELECT id, version_num, status, checksum_sha256, created_by, published_at, created_at
+                FROM model_versions
+                WHERE domain_id = %s
+                ORDER BY version_num DESC
+                """,
+                (domain_id,),
+            )
+            rows = await cur.fetchall()
+
+        return [
+            ModelVersionSummary(
+                id=row[0] if isinstance(row[0], UUID) else UUID(str(row[0])),
+                version_num=int(row[1]),
+                status=str(row[2]),
+                checksum_sha256=str(row[3]),
+                created_by=str(row[4]),
+                published_at=row[5],
+                created_at=row[6],
+            )
+            for row in rows
+        ]
+
 
 __all__ = [
     "DomainNotFoundError",
+    "DomainSummary",
     "ModelPublisher",
+    "ModelVersionSummary",
     "PublishDatasourceNotFoundError",
     "PublishError",
     "PublishResult",
