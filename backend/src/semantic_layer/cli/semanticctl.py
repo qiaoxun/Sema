@@ -256,7 +256,11 @@ def db_migrate(
         await meta_db.open()
         try:
             runner = MigrationRunner(meta_db)
-            return await runner.apply_pending()
+            applied_versions = await runner.apply_pending()
+            ensure_partitions = getattr(runner, "ensure_monthly_partitions", None)
+            if callable(ensure_partitions):
+                await ensure_partitions()
+            return applied_versions
         finally:
             await meta_db.close()
 

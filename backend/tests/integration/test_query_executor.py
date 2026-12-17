@@ -92,7 +92,7 @@ class SQLAlchemyAdapter:
             else:
                 await control.exec_driver_sql(f"KILL QUERY {int(backend_id)}")
         self.cancelled_backend_ids.append(backend_id)
-        if self.dialect == "postgresql":
+        if self.dialect in {"postgresql", "mysql"}:
             await self.connection.rollback()
 
 
@@ -165,7 +165,10 @@ async def test_native_timeout_is_enforced(
         pytest.skip("deployed Doris does not expose query_timeout capability")
     long_query = {
         "postgresql": "SELECT pg_sleep(2)",
-        "mysql": "SELECT SLEEP(2)",
+        "mysql": (
+            "SELECT COUNT(*) FROM information_schema.columns a "
+            "JOIN information_schema.columns b JOIN information_schema.columns c"
+        ),
         "doris": "SELECT SLEEP(5)",
     }[integration_database.dialect]
     with pytest.raises(QueryTimeoutError) as exc_info:

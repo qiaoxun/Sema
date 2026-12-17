@@ -932,3 +932,44 @@ async def test_doris_pool_manager_lifecycle_and_pg_role_grant_flags() -> None:
     await role_adapter.release()
     assert role_pool.put_count == 1
 
+
+@pytest.mark.asyncio
+async def test_pg_adapter_omits_empty_params_and_parameterizes_pg_toast_like() -> None:
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    class _StrictCursor:
+        def __init__(self) -> None:
+            self.description = [("v",)]
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def execute(self, *args: Any, **kwargs: Any) -> None:
+            calls.append((args, kwargs))
+
+        async def fetchall(self) -> list[tuple[Any, ...]]:
+            return [(1,)]
+
+    class _StrictConn:
+        closed = False
+
+        def cursor(self) -> _StrictCursor:
+            return _StrictCursor()
+
+        async def rollback(self) -> None:
+            return None
+
+    adapter = PostgresWarehouseAdapter(_FakePgPool(conn=_StrictConn()))
+    await adapter.execute("SELECT '%' AS pct")
+    assert calls[-1] == (("SELECT '%' AS pct",), {})
+
+    await adapter.get_grants()
+    schema_call = calls[-1][0]
+    assert len(schema_call) == 2
+    assert "pg_toast%" not in schema_call[0]
+    assert schema_call[1] == ("pg_toast%",)
+    await adapter.release()
+

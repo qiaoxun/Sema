@@ -1008,6 +1008,8 @@ def test_semanticctl_db_migrate_maintain_and_rotate_keys(
     res_migrate = runner.invoke(semanticctl.app, ["db", "migrate"])
     assert res_migrate.exit_code == 0, res_migrate.stdout
     assert "001_initial_schema" in res_migrate.stdout
+    assert ("apply_pending", None) in events
+    assert ("ensure_partitions", 2) in events
     assert ("db_open", None) in events
     assert ("db_close", None) in events
 

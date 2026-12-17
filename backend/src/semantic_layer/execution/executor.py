@@ -258,8 +258,11 @@ class QueryExecutor:
             or getattr(adapter, "raw_connection", None)
         )
         if dialect == "postgresql" and connection is not None:
-            info = getattr(connection, "info", None)
-            value = getattr(info, "backend_pid", None)
+            try:
+                info = getattr(connection, "info", None)
+                value = getattr(info, "backend_pid", None)
+            except Exception:  # noqa: BLE001 — proxy wrappers (e.g. SQLAlchemy AsyncConnection) fall back to get_backend_id()
+                value = None
             if value is not None:
                 return str(value)
         if dialect == "mysql" and connection is not None:

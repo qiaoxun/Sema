@@ -21,7 +21,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "${SL_BACKEND_PORT:-8000}:8000"
     environment:
       SL_META_DB_DSN: "${SL_META_DB_DSN:-postgresql://semantic:semantic@postgres:5432/semantic_layer}"
       SL_MASTER_KEY: "${SL_MASTER_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}"
@@ -36,7 +36,7 @@ services:
     depends_on:
       - backend
     ports:
-      - "3000:80"
+      - "${SL_FRONTEND_PORT:-3000}:80"
 
 volumes:
   pg_data:

@@ -214,7 +214,11 @@ def create_app(
         await meta_db.open()
         try:
             if active_settings.auto_migrate:
-                await MigrationRunner(meta_db).apply_pending()
+                runner = MigrationRunner(meta_db)
+                await runner.apply_pending()
+                ensure_partitions = getattr(runner, "ensure_monthly_partitions", None)
+                if callable(ensure_partitions):
+                    await ensure_partitions()
             await audit_sink.start()
             await ir_cache.start()
             async with mcp.session_manager.run():

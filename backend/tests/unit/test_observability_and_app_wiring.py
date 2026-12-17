@@ -724,6 +724,10 @@ async def test_create_app_lifespan_wires_spec06_services_and_shuts_down_cleanly(
             events.append("migrations.apply_pending")
             return ["001_initial_schema"]
 
+        async def ensure_monthly_partitions(self) -> list[str]:
+            events.append("migrations.ensure_monthly_partitions")
+            return ["query_audit_logs_2026_12"]
+
     class _FakeDomainIRCache:
         def __init__(self, **kwargs: Any) -> None:
             self.is_ready = False
@@ -801,9 +805,14 @@ async def test_create_app_lifespan_wires_spec06_services_and_shuts_down_cleanly(
 
     if auto_migrate:
         assert "migrations.apply_pending" in events
+        assert "migrations.ensure_monthly_partitions" in events
         assert events.index("meta_db.open") < events.index("migrations.apply_pending")
+        assert events.index("migrations.apply_pending") < events.index(
+            "migrations.ensure_monthly_partitions"
+        )
     else:
         assert "migrations.apply_pending" not in events
+        assert "migrations.ensure_monthly_partitions" not in events
 
     assert events.index("audit_sink.start") < events.index("audit_sink.stop")
     assert events.index("audit_sink.stop") < events.index("pool_manager.close_all")

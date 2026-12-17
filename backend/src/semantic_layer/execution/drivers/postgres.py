@@ -71,7 +71,10 @@ class PostgresWarehouseAdapter:
         conn = await self._ensure_conn()
         bound = tuple(params)
         async with conn.cursor() as cur:
-            await cur.execute(sql, bound)
+            if bound:
+                await cur.execute(sql, bound)
+            else:
+                await cur.execute(sql)
             if cur.description is None:
                 return []
             rows = await cur.fetchall()
@@ -142,8 +145,9 @@ class PostgresWarehouseAdapter:
             SELECT bool_or(has_schema_privilege(current_user, n.oid, 'CREATE')) AS has_create
             FROM pg_namespace n
             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-              AND n.nspname NOT LIKE 'pg_toast%'
-            """
+              AND n.nspname NOT LIKE %s
+            """,
+            ("pg_toast%",),
         )
         if schema_rows and bool(schema_rows[0].get("has_create")):
             grants.append("CREATE")

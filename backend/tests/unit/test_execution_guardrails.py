@@ -366,3 +366,15 @@ async def test_executor_fallback_cancel_formats_dialect_backend_id() -> None:
 
     await QueryExecutor()._cancel("mysql", FallbackMysqlAdapter(), "84")
     assert mysql_calls == [("KILL QUERY 84", ())]
+
+
+@pytest.mark.asyncio
+async def test_executor_backend_id_falls_back_when_proxy_info_raises() -> None:
+    class _BrokenProxyConn:
+        @property
+        def info(self) -> object:
+            raise RuntimeError("MissingGreenlet")
+
+    adapter = FakeAdapter("postgresql", [])
+    adapter.conn = _BrokenProxyConn()  # type: ignore[attr-defined]
+    assert await QueryExecutor()._backend_id(adapter, "postgresql") == "backend-1"
