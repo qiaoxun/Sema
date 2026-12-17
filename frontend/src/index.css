@@ -1,0 +1,80 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --sl-bg: #F7F7F4;
+  --sl-surface: #FFFFFF;
+  --sl-surface-elevated: #FCFBF8;
+  --sl-border: #E2E4DF;
+  --sl-border-strong: #C9CEC5;
+  --sl-ink: #121619;
+  --sl-ink-muted: #525B63;
+  --sl-ink-subtle: #78828A;
+  --sl-accent: #0D6E6E;
+  --sl-accent-hover: #095656;
+  --sl-accent-soft: #E6F2F2;
+  --sl-emerald: #047857;
+  --sl-emerald-soft: #ECFDF5;
+  --sl-amber: #B45309;
+  --sl-amber-soft: #FFFBEB;
+  --sl-crimson: #BE123C;
+  --sl-crimson-soft: #FFF1F2;
+  --sl-grid-line: rgba(18, 22, 25, 0.045);
+}
+
+.dark {
+  --sl-bg: #0C1014;
+  --sl-surface: #131920;
+  --sl-surface-elevated: #182029;
+  --sl-border: #1F2933;
+  --sl-border-strong: #32404E;
+  --sl-ink: #E8EDF2;
+  --sl-ink-muted: #9AA7B4;
+  --sl-ink-subtle: #6E7D8C;
+  --sl-accent: #2DD4BF;
+  --sl-accent-hover: #14B8A6;
+  --sl-accent-soft: rgba(45, 212, 191, 0.12);
+  --sl-emerald: #34D399;
+  --sl-emerald-soft: rgba(52, 211, 153, 0.12);
+  --sl-amber: #FBBF24;
+  --sl-amber-soft: rgba(251, 191, 36, 0.12);
+  --sl-crimson: #FB7185;
+  --sl-crimson-soft: rgba(251, 113, 133, 0.12);
+  --sl-grid-line: rgba(232, 237, 242, 0.035);
+}
+
+@layer base {
+  html {
+    font-family: "Plus Jakarta Sans", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background-color: var(--sl-bg);
+    color: var(--sl-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  kbd,
+  samp,
+  .font-mono {
+    font-family: "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.sl-blueprint-grid {
+  background-color: var(--sl-bg);
+  background-image:
+    linear-gradient(to right, var(--sl-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--sl-grid-line) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+.sl-card {
+  background-color: var(--sl-surface);
+  border: 1px solid var(--sl-border);
+}
+
+.sl-hairline {
+  border-color: var(--sl-border);
+}

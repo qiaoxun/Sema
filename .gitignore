@@ -5,3 +5,7 @@ __pycache__/
 *.egg-info/
 .worktrees/
 .claude/
+frontend/node_modules/
+frontend/dist/
+frontend/playwright-report/
+frontend/test-results/
