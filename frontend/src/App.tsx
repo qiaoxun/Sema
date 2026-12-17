@@ -6,6 +6,7 @@ import { useAuth } from './lib/auth';
 import { useI18n, type TranslationKey } from './lib/i18n';
 import { DataSourcesPage } from './pages/DataSourcesPage';
 import { LoginPage } from './pages/LoginPage';
+import { ModelsStudioPage } from './pages/ModelsStudioPage';
 import { OverviewPage } from './pages/OverviewPage';
 
 function PhasePlaceholder({
@@ -103,11 +104,7 @@ export function App() {
           path="/models"
           element={
             <AdminRouteGuard>
-              <PhasePlaceholder
-                titleKey="placeholder.modelsTitle"
-                descKey="placeholder.modelsDesc"
-                routeTag="/models"
-              />
+              <ModelsStudioPage />
             </AdminRouteGuard>
           }
         />
