@@ -3,37 +3,13 @@ import type { ReactNode } from 'react';
 import { Link, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
 import { useAuth } from './lib/auth';
-import { useI18n, type TranslationKey } from './lib/i18n';
+import { useI18n } from './lib/i18n';
+import { AuditLogsPage } from './pages/AuditLogsPage';
 import { DataSourcesPage } from './pages/DataSourcesPage';
 import { LoginPage } from './pages/LoginPage';
 import { ModelsStudioPage } from './pages/ModelsStudioPage';
 import { OverviewPage } from './pages/OverviewPage';
-
-function PhasePlaceholder({
-  titleKey,
-  descKey,
-  routeTag,
-}: {
-  titleKey: TranslationKey;
-  descKey: TranslationKey;
-  routeTag: string;
-}) {
-  const { t } = useI18n();
-  return (
-    <div className="sl-card rounded-lg p-6 space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-mono text-xs px-2 py-0.5 rounded bg-[var(--sl-accent-soft)] text-[var(--sl-accent)] font-semibold">
-          {routeTag}
-        </span>
-        <span className="font-mono text-xs text-[var(--sl-ink-subtle)]">
-          {t('common.comingSoon')}
-        </span>
-      </div>
-      <h2 className="text-lg font-bold tracking-tight">{t(titleKey)}</h2>
-      <p className="text-sm text-[var(--sl-ink-muted)] max-w-2xl">{t(descKey)}</p>
-    </div>
-  );
-}
+import { PlaygroundPage } from './pages/PlaygroundPage';
 
 function AdminRouteGuard({ children }: { children: ReactNode }) {
   const { caller } = useAuth();
@@ -108,25 +84,12 @@ export function App() {
             </AdminRouteGuard>
           }
         />
-        <Route
-          path="/playground"
-          element={
-            <PhasePlaceholder
-              titleKey="placeholder.playgroundTitle"
-              descKey="placeholder.playgroundDesc"
-              routeTag="/playground"
-            />
-          }
-        />
+        <Route path="/playground" element={<PlaygroundPage />} />
         <Route
           path="/audit"
           element={
             <AdminRouteGuard>
-              <PhasePlaceholder
-                titleKey="placeholder.auditTitle"
-                descKey="placeholder.auditDesc"
-                routeTag="/audit"
-              />
+              <AuditLogsPage />
             </AdminRouteGuard>
           }
         />
