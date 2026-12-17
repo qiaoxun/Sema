@@ -4,6 +4,7 @@ import { Link, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
 import { useAuth } from './lib/auth';
 import { useI18n, type TranslationKey } from './lib/i18n';
+import { DataSourcesPage } from './pages/DataSourcesPage';
 import { LoginPage } from './pages/LoginPage';
 import { OverviewPage } from './pages/OverviewPage';
 
@@ -94,11 +95,7 @@ export function App() {
           path="/datasources"
           element={
             <AdminRouteGuard>
-              <PhasePlaceholder
-                titleKey="placeholder.datasourcesTitle"
-                descKey="placeholder.datasourcesDesc"
-                routeTag="/datasources"
-              />
+              <DataSourcesPage />
             </AdminRouteGuard>
           }
         />
