@@ -12,6 +12,7 @@ from semantic_layer.storage.db import MetadataDB
 
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 _PARTITION_NAME_RE = re.compile(r"^query_audit_logs_(\d{4})_(\d{2})$")
+_ADMIN_PARTITION_NAME_RE = re.compile(r"^admin_audit_events_(\d{4})_(\d{2})$")
 
 
 class MigrationChecksumError(RuntimeError):
@@ -211,4 +212,74 @@ class MigrationRunner:
                     await cur.execute(stmt)
                     dropped.append(partition_name)
 
+        return dropped
+
+    async def ensure_admin_audit_partitions(
+        self,
+        months_ahead: int = 2,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """Create current and upcoming monthly admin-audit partitions."""
+        if months_ahead < 0:
+            raise ValueError("months_ahead must be >= 0")
+        base = _normalize_utc(now or datetime.now(UTC))
+        ensured: list[str] = []
+        async with self._db.pool.connection() as conn, conn.cursor() as cur:
+            for offset in range(months_ahead + 1):
+                total_months = base.year * 12 + base.month - 1 + offset
+                year, month_zero = divmod(total_months, 12)
+                start, end, suffix = monthly_partition_bounds(
+                    datetime(year, month_zero + 1, 1, tzinfo=UTC)
+                )
+                name = f"admin_audit_events_{suffix}"
+                if _ADMIN_PARTITION_NAME_RE.fullmatch(name) is None:
+                    raise ValueError(f"Invalid admin audit partition name: {name!r}")
+                stmt = sql.SQL(
+                    "CREATE TABLE IF NOT EXISTS {} PARTITION OF admin_audit_events "
+                    "FOR VALUES FROM ({}) TO ({})"
+                ).format(
+                    sql.Identifier(name),
+                    sql.Literal(start.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                    sql.Literal(end.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                )
+                await cur.execute(stmt)
+                ensured.append(name)
+        return ensured
+
+    async def drop_expired_admin_audit_partitions(
+        self,
+        retention_days: int = 365,
+        now: datetime | None = None,
+    ) -> list[str]:
+        """Drop monthly admin-audit partitions outside the configured retention window."""
+        if retention_days < 1:
+            raise ValueError("retention_days must be >= 1")
+        cutoff = _normalize_utc(now or datetime.now(UTC)) - timedelta(days=retention_days)
+        dropped: list[str] = []
+        async with self._db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT c.relname FROM pg_inherits i
+                JOIN pg_class c ON c.oid = i.inhrelid
+                JOIN pg_class p ON p.oid = i.inhparent
+                WHERE p.relname = 'admin_audit_events'
+                ORDER BY c.relname ASC
+                """
+            )
+            for (relname,) in await cur.fetchall():
+                name = str(relname)
+                match = _ADMIN_PARTITION_NAME_RE.fullmatch(name)
+                if match is None:
+                    continue
+                year, month = int(match.group(1)), int(match.group(2))
+                if not 1 <= month <= 12:
+                    continue
+                _, month_end, _ = monthly_partition_bounds(
+                    datetime(year, month, 1, tzinfo=UTC)
+                )
+                if month_end <= cutoff:
+                    await cur.execute(
+                        sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(name))
+                    )
+                    dropped.append(name)
         return dropped

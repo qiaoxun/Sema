@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
@@ -49,15 +48,11 @@ def assert_tenant_access(
     resource_tenant_id: str | None,
     *,
     settings: Settings,
-    allowed_tenants: Sequence[str] | None = None,
 ) -> None:
     """Enforce tenant ownership for tenant admins while allowing platform admins globally."""
     if is_platform_admin(caller, settings):
         return
-    if resource_tenant_id is not None:
-        if resource_tenant_id == caller.tenant_id:
-            return
-    elif allowed_tenants and caller.tenant_id in allowed_tenants:
+    if resource_tenant_id is not None and resource_tenant_id == caller.tenant_id:
         return
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,

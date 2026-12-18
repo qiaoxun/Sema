@@ -189,6 +189,14 @@ To guarantee one slow warehouse never exhausts global threads or connections (`P
 
 OpenTelemetry wires an in-process `TracerProvider` covering `auth` → `retrieval` → `compile` → `warehouse_exec`, syncing `X-Trace-Id` / `CallerContext.trace_id` into HTTP headers, MCP responses, and `query_audit_logs`, with optional OTLP HTTP/JSON export when `otel_exporter_otlp_endpoint` is configured (no-op exporter otherwise).
 
+### 4.3 Local User Accounts & Security Audit
+
+* Ordered migrations `002_users.sql`, `004_user_management.sql`, `005_admin_audit.sql`, and `006_login_rate_limits.sql` add password accounts, account versions, partitioned account-administration events, and shared login throttling. The username migration takes an exclusive lock while it checks and canonicalizes existing rows; conflicting or invalid usernames stop the migration for operator repair.
+* Local JWTs include a stable account UUID and `auth_version`. The API checks active status, tenant, UUID, and version against PostgreSQL on every local-token request. A password reset, role/scope change, tenant move, disable, password change, or session revocation invalidates previous local tokens. External JWT/HMAC callers remain on their existing path. **Legacy local JWTs issued before the `auth_type=local` claim cannot be distinguished from external JWTs**; at rollout, let the previous maximum token lifetime expire or coordinate signing-key rotation (which may also invalidate external HS256 tokens).
+* Password login uses a PostgreSQL-backed token bucket shared across API workers. Bucket keys are HMACed with the metadata master key. Forwarded IP headers are ignored unless the direct peer is in `SL_TRUSTED_PROXY_IPS`; configure this only for trusted proxy CIDRs, and configure those proxies to replace or append forwarding headers safely.
+* The current `admin_audit_events` partition is ensured before each audited write as a fallback, and startup / `semanticctl db migrate` provision current and future partitions. Schedule `semanticctl db maintain --admin-retention-days 365` at least monthly (especially when automatic migration/maintenance is disabled); this drops expired monthly partitions rather than deleting individual rows. API audit queries are also bounded to the configured retention window.
+* `SL_DEVELOPMENT_MODE=true` is required to accept the built-in Docker Compose bootstrap credential. Production deployments must set it to `false` and supply a unique bootstrap password through `SL_BOOTSTRAP_ADMIN_PASSWORD`. New bootstrap accounts require a password change at first sign-in.
+
 ---
 
 ## 5. Private Deployment & V1.1 / V2.0 Evolution Hooks

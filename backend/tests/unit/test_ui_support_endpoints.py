@@ -31,8 +31,10 @@ from semantic_layer.storage.datasources import (
 from semantic_layer.storage.publisher import (
     DomainNotFoundError,
     DomainSummary,
+    DomainTenantForbiddenError,
     ModelPublisher,
     ModelVersionSummary,
+    PublishResult,
 )
 
 _JWT_SECRET = "ui-support-test-jwt-secret-at-least-32-bytes"
@@ -140,7 +142,6 @@ class _FakeCursor:
                         dom["published_version_id"],
                         mv["version_num"] if mv else None,
                         mv["checksum_sha256"] if mv else None,
-                        mv["compiled_ir"] if mv else None,
                         dom["updated_at"],
                     )
                 )
@@ -291,16 +292,45 @@ class _FakeModelPublisher:
             item
             for item in self.domains
             if item.tenant_id == tenant_id
-            or (
-                item.tenant_id is None
-                and (not item.allowed_tenants or tenant_id in item.allowed_tenants)
-            )
         ]
 
     async def list_versions(self, domain: str) -> list[ModelVersionSummary]:
         if domain not in self.versions:
             raise DomainNotFoundError(f"Domain '{domain}' was not found.")
         return list(self.versions[domain])
+
+    async def publish(
+        self,
+        domain: str,
+        files: dict[str, str],
+        *,
+        created_by: str,
+        tenant_id: str | None = None,
+        datasource_id: uuid.UUID | None = None,
+    ) -> PublishResult:
+        _ = files, created_by, datasource_id
+        existing = next((d for d in self.domains if d.domain == domain), None)
+        resolved = tenant_id or "default"
+        if existing is not None and existing.tenant_id != resolved:
+            raise DomainTenantForbiddenError(
+                f"Domain '{domain}' belongs to another tenant."
+            )
+        if existing is None:
+            self.domains.append(
+                DomainSummary(
+                    domain=domain,
+                    tenant_id=resolved,
+                    datasource_id=uuid.uuid4(),
+                    version_num=1,
+                )
+            )
+        return PublishResult(
+            domain=domain,
+            version_id=str(uuid.uuid4()),
+            version_num=1,
+            checksum_sha256="sha-pub",
+            assets_indexed=1,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +424,7 @@ def test_auth_me_endpoint_and_cors_middleware(monkeypatch: pytest.MonkeyPatch) -
         "trace_id": "tr_custom_123",
         "is_admin": False,
         "is_platform_admin": False,
+        "must_change_password": False,
     }
 
     # Tenant admin
@@ -579,7 +610,6 @@ async def test_model_publisher_list_domains_and_versions() -> None:
                 "created_by": "alice",
                 "published_at": now - timedelta(hours=1),
                 "created_at": now - timedelta(hours=1),
-                "compiled_ir": {"allowed_tenants": []},
             },
             ver_a2: {
                 "id": ver_a2,
@@ -590,7 +620,6 @@ async def test_model_publisher_list_domains_and_versions() -> None:
                 "created_by": "alice",
                 "published_at": now,
                 "created_at": now,
-                "compiled_ir": {"allowed_tenants": []},
             },
             ver_b1: {
                 "id": ver_b1,
@@ -601,7 +630,6 @@ async def test_model_publisher_list_domains_and_versions() -> None:
                 "created_by": "bob",
                 "published_at": now,
                 "created_at": now,
-                "compiled_ir": {"allowed_tenants": []},
             },
             ver_g1: {
                 "id": ver_g1,
@@ -612,7 +640,6 @@ async def test_model_publisher_list_domains_and_versions() -> None:
                 "created_by": "root",
                 "published_at": now,
                 "created_at": now,
-                "compiled_ir": {"allowed_tenants": []},
             },
             ver_r1: {
                 "id": ver_r1,
@@ -623,7 +650,6 @@ async def test_model_publisher_list_domains_and_versions() -> None:
                 "created_by": "root",
                 "published_at": now,
                 "created_at": now,
-                "compiled_ir": {"allowed_tenants": ["tenant-b"]},
             },
         },
     )
@@ -640,14 +666,10 @@ async def test_model_publisher_list_domains_and_versions() -> None:
     assert all_domains[0].version_num == 2
 
     tenant_a_domains = await publisher.list_domains(tenant_id="tenant-a")
-    assert [d.domain for d in tenant_a_domains] == ["sales_a", "shared_global"]
+    assert [d.domain for d in tenant_a_domains] == ["sales_a"]
 
     tenant_b_domains = await publisher.list_domains(tenant_id="tenant-b")
-    assert [d.domain for d in tenant_b_domains] == [
-        "sales_b",
-        "shared_b_only",
-        "shared_global",
-    ]
+    assert [d.domain for d in tenant_b_domains] == ["sales_b"]
 
     versions = await publisher.list_versions("sales_a")
     assert [v.version_num for v in versions] == [2, 1]
@@ -727,7 +749,6 @@ async def test_admin_router_snapshots_models_and_versions_endpoints() -> None:
                 published_version_id=ver_a_id,
                 version_num=1,
                 checksum_sha256="sha-a",
-                allowed_tenants=[],
                 updated_at=now,
             ),
             DomainSummary(
@@ -739,19 +760,17 @@ async def test_admin_router_snapshots_models_and_versions_endpoints() -> None:
                 published_version_id=ver_b_id,
                 version_num=1,
                 checksum_sha256="sha-b",
-                allowed_tenants=[],
                 updated_at=now,
             ),
             DomainSummary(
                 domain="shared_a",
                 display_name="Shared A",
-                tenant_id=None,
+                tenant_id="tenant-a",
                 datasource_id=ds_a.id,
                 datasource_name="pg_a",
                 published_version_id=ver_g_id,
                 version_num=1,
                 checksum_sha256="sha-g",
-                allowed_tenants=["tenant-a"],
                 updated_at=now,
             ),
         ],
@@ -882,6 +901,35 @@ async def test_admin_router_snapshots_models_and_versions_endpoints() -> None:
 
     vers_plat = client.get("/api/v1/admin/models/sales_b/versions", headers=headers_plat)
     assert vers_plat.status_code == 200
+
+    # Publishing assigns caller.tenant_id even for platform_admin and blocks cross-tenant hijacking
+    pub_plat = client.post(
+        "/api/v1/admin/models/ops_domain/publish",
+        headers=headers_plat,
+        json={"files": {"domain.yaml": "version: '1.0'\ndomain: ops_domain\ndatasource: pg\n"}},
+    )
+    assert pub_plat.status_code == 200
+    ops_summary = next(d for d in publisher.domains if d.domain == "ops_domain")
+    assert ops_summary.tenant_id == "ops"
+
+    hijack_plat = client.post(
+        "/api/v1/admin/models/sales_b/publish",
+        headers=headers_plat,
+        json={"files": {"domain.yaml": "version: '1.0'\ndomain: sales_b\ndatasource: pg_b\n"}},
+    )
+    assert hijack_plat.status_code == 403
+    assert hijack_plat.json()["detail"]["error_code"] == "TENANT_FORBIDDEN"
+
+    mismatch_tenant = client.post(
+        "/api/v1/admin/models/ops_domain/publish",
+        headers=headers_plat,
+        json={
+            "files": {"domain.yaml": "version: '1.0'\ndomain: ops_domain\ndatasource: pg\n"},
+            "tenant_id": "tenant-a",
+        },
+    )
+    assert mismatch_tenant.status_code == 403
+    assert mismatch_tenant.json()["detail"]["error_code"] == "TENANT_FORBIDDEN"
 
 
 # ---------------------------------------------------------------------------

@@ -10,12 +10,13 @@ import math
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar
+from uuid import UUID
 
 import jwt
 from fastapi import HTTPException, Request, status
@@ -44,6 +45,10 @@ class CallerContext(BaseModel):
     allow_unbounded_partition_scan: bool = False
     can_view_compiled_sql: bool = True
     trace_id: str = Field(min_length=1)
+    auth_type: str | None = None
+    local_user_id: UUID | None = None
+    auth_version: int | None = None
+    must_change_password: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +70,11 @@ def _safe_trace_id(value: Any) -> str:
     if isinstance(value, str) and 1 <= len(value) <= 128 and re.fullmatch(r"[A-Za-z0-9._:-]+", value):
         return value
     return new_trace_id()
+
+
+def resolve_request_trace_id(headers: Any) -> str:
+    """Resolve and validate incoming trace correlation headers or generate a new trace ID."""
+    return _safe_trace_id(headers.get("x-trace-id") or headers.get("traceparent"))
 
 
 def set_current_caller(context: CallerContext | None) -> Any:
@@ -141,12 +151,31 @@ def _claims_to_context(
         return ()
 
     roles = _strings("roles")
+    auth_type = claims.get("auth_type")
+    local_user_id: UUID | None = None
+    auth_version: int | None = None
+    must_change_password = False
+    if auth_type == "local":
+        raw_user_id = claims.get("user_uuid")
+        raw_auth_version = claims.get("auth_version")
+        try:
+            local_user_id = UUID(str(raw_user_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise AuthError("Invalid local user token") from exc
+        if isinstance(raw_auth_version, bool) or not isinstance(raw_auth_version, int) or raw_auth_version < 0:
+            raise AuthError("Invalid local user token")
+        auth_version = raw_auth_version
+        must_change_password = claims.get("must_change_password") is True
     return CallerContext(
         tenant_id=tenant_id,
         user_id=user_id,
         roles=roles,
         org_scopes=_strings("org_scopes"),
         trace_id=_safe_trace_id(incoming_trace_id or claims.get("trace_id")),
+        auth_type="local" if auth_type == "local" else None,
+        local_user_id=local_user_id,
+        auth_version=auth_version,
+        must_change_password=must_change_password,
         **derive_capabilities(roles, settings),
     )
 
@@ -184,6 +213,61 @@ def verify_jwt_token(
     if not isinstance(claims, dict):
         raise AuthError("Invalid bearer token")
     return _claims_to_context(claims, settings, incoming_trace_id)
+
+
+def issue_access_token(
+    *,
+    tenant_id: str,
+    user_id: str,
+    roles: Sequence[str] = (),
+    org_scopes: Sequence[str] = (),
+    settings: Settings,
+    ttl_sec: int | None = None,
+    now: int | None = None,
+    local_user_id: UUID | None = None,
+    auth_version: int | None = None,
+    must_change_password: bool = False,
+) -> tuple[str, int]:
+    """Mint a signed HS256 JWT carrying tenant, user, and RBAC/scope claims."""
+    secret = settings.jwt_secret.get_secret_value() if settings.jwt_secret else None
+    if not secret:
+        raise AuthError(
+            "Password login requires HS256 JWT configuration (SL_JWT_SECRET)",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    if "HS256" not in settings.jwt_algorithms:
+        raise AuthError(
+            "HS256 must be enabled in jwt_algorithms to issue login tokens",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    effective_ttl = int(ttl_sec if ttl_sec is not None else settings.login_token_ttl_sec)
+    issued_at = int(time.time()) if now is None else now
+    claims: dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "sub": user_id,
+        "roles": list(roles),
+        "org_scopes": list(org_scopes),
+        "iat": issued_at,
+        "exp": issued_at + effective_ttl,
+    }
+    if settings.jwt_issuer is not None:
+        claims["iss"] = settings.jwt_issuer
+    if settings.jwt_audience is not None:
+        claims["aud"] = settings.jwt_audience
+    if local_user_id is not None:
+        if auth_version is None or auth_version < 0:
+            raise ValueError("local JWT requires a non-negative auth_version")
+        claims.update(
+            {
+                "auth_type": "local",
+                "user_uuid": str(local_user_id),
+                "auth_version": auth_version,
+                "must_change_password": must_change_password,
+            }
+        )
+    token = jwt.encode(claims, secret, algorithm="HS256")
+    return token, effective_ttl
 
 
 def _decode_b64(value: str) -> bytes:
@@ -275,13 +359,63 @@ def extract_caller_context(request: Request, settings: Settings) -> CallerContex
     raise AuthError("Authentication required")
 
 
+async def validate_local_caller(
+    request: Request,
+    context: CallerContext,
+    user_store: Any | None = None,
+) -> CallerContext:
+    """Validate local JWT state against PostgreSQL on every request for immediate revocation."""
+    if context.auth_type != "local":
+        return context
+    app_state = getattr(request.app, "state", None)
+    user_store = user_store or getattr(app_state, "user_store", None)
+    if user_store is None or context.local_user_id is None or context.auth_version is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error_code": "AUTH_STORE_UNAVAILABLE", "message": "Local authentication is unavailable"},
+        )
+    try:
+        user = await user_store.get_by_id(context.local_user_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error_code": "AUTH_STORE_UNAVAILABLE", "message": "Local authentication is unavailable"},
+        ) from exc
+    if (
+        user is None
+        or not user.is_active
+        or user.auth_version != context.auth_version
+        or user.username != context.user_id
+        or user.tenant_id != context.tenant_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error_code": "LOCAL_SESSION_REVOKED", "message": "Session is no longer valid"},
+        )
+    return context.model_copy(update={"must_change_password": user.must_change_password})
+
+
+def enforce_password_change_gate(request: Request, context: CallerContext) -> None:
+    """Restrict forced-password-change sessions to identity and credential update routes."""
+    if not context.must_change_password:
+        return
+    if request.url.path in {
+        "/api/v1/auth/me",
+        "/api/v1/auth/change-password",
+        "/api/v1/auth/logout",
+    }:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error_code": "PASSWORD_CHANGE_REQUIRED", "message": "Change your password before continuing"},
+    )
+
+
 async def require_caller_context(request: Request) -> AsyncIterator[CallerContext]:
     """Bind the verified request caller for the dependency's request lifetime."""
     app_state = getattr(request.app, "state", None)
     settings = getattr(app_state, "settings", None)
-    incoming_trace_id = _safe_trace_id(
-        request.headers.get("x-trace-id") or request.headers.get("traceparent")
-    )
+    incoming_trace_id = resolve_request_trace_id(request.headers)
     if settings is None:
         with trace_span("auth", trace_id=incoming_trace_id, attributes={"transport": "rest"}):
             raise HTTPException(
@@ -300,6 +434,8 @@ async def require_caller_context(request: Request) -> AsyncIterator[CallerContex
             raise exc.to_http_exception() from exc
         auth_span.set_attribute("sl.trace_id", context.trace_id)
 
+    context = await validate_local_caller(request, context)
+    enforce_password_change_gate(request, context)
     request.state.sl_trace_id = context.trace_id
     token = set_current_caller(context)
     try:

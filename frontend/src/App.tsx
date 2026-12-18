@@ -10,6 +10,8 @@ import { LoginPage } from './pages/LoginPage';
 import { ModelsStudioPage } from './pages/ModelsStudioPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlaygroundPage } from './pages/PlaygroundPage';
+import { UsersPage } from './pages/UsersPage';
+import { ChangePasswordPage } from './pages/ChangePasswordPage';
 
 function AdminRouteGuard({ children }: { children: ReactNode }) {
   const { caller } = useAuth();
@@ -64,6 +66,15 @@ export function App() {
     );
   }
 
+  if (caller.must_change_password) {
+    return (
+      <Routes>
+        <Route path="/change-password" element={<ChangePasswordPage />} />
+        <Route path="*" element={<Navigate to="/change-password" replace />} />
+      </Routes>
+    );
+  }
+
   return (
     <AppShell>
       <Routes>
@@ -90,6 +101,14 @@ export function App() {
           element={
             <AdminRouteGuard>
               <AuditLogsPage />
+            </AdminRouteGuard>
+          }
+        />
+        <Route
+          path="/users"
+          element={
+            <AdminRouteGuard>
+              <UsersPage />
             </AdminRouteGuard>
           }
         />

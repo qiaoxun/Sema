@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import csv
+import io
+import json
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -24,6 +27,7 @@ from semantic_layer.execution.pool_manager import (
     test_datasource_connection,
 )
 from semantic_layer.service.agent_service import AuditStatus
+from semantic_layer.storage.admin_audit import AdminAuditPage, AdminAuditStore
 from semantic_layer.storage.audit import AuditQueryFilter, AuditQueryPage
 from semantic_layer.storage.crawler import StoredTableSnapshot
 from semantic_layer.storage.datasources import (
@@ -35,11 +39,20 @@ from semantic_layer.storage.datasources import (
 from semantic_layer.storage.publisher import (
     DomainNotFoundError,
     DomainSummary,
+    DomainTenantForbiddenError,
     ModelVersionSummary,
     PublishDatasourceNotFoundError,
     PublishResult,
     PublishValidationError,
 )
+from semantic_layer.storage.user_management import (
+    DuplicateUsernameError,
+    LastAdminError,
+    UserManagementStore,
+    UserNotFoundError,
+    UserVersionConflictError,
+)
+from semantic_layer.storage.users import UserPublic
 
 logger = structlog.get_logger(__name__)
 
@@ -92,6 +105,60 @@ class ModelPublishRequest(BaseModel):
     files: dict[str, str] = Field(min_length=1)
     tenant_id: str | None = None
     datasource_id: UUID | None = None
+
+
+class UserCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+    tenant_id: str | None = None
+    confirm_new_tenant: bool = False
+    roles: list[str] = Field(default_factory=lambda: ["analyst"])
+    org_scopes: list[str] = Field(default_factory=list)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class UserUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: int = Field(ge=1)
+    roles: list[str] | None = None
+    org_scopes: list[str] | None = None
+    tenant_id: str | None = None
+    confirm_new_tenant: bool = False
+    is_active: bool | None = None
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class UserPasswordResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: int = Field(ge=1)
+    password: str = Field(min_length=1, max_length=256)
+    reason: str = Field(min_length=10, max_length=500)
+
+
+class UserRevokeSessionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: int = Field(ge=1)
+    reason: str = Field(min_length=10, max_length=500)
+
+
+class UserPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: list[UserPublic]
+    total: int
+    limit: int
+    offset: int
+
+
+class TenantListResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: list[str]
 
 
 def _require_service(request: Request, attr: str, label: str) -> Any:
@@ -426,13 +493,8 @@ async def list_model_versions(
                     "message": f"Domain '{domain}' was not found.",
                 },
             )
-        if matched.tenant_id is not None or matched.allowed_tenants:
-            assert_tenant_access(
-                caller,
-                matched.tenant_id,
-                settings=settings,
-                allowed_tenants=matched.allowed_tenants,
-            )
+        if matched.tenant_id != caller.tenant_id:
+            assert_tenant_access(caller, matched.tenant_id, settings=settings)
 
     try:
         return await model_publisher.list_versions(domain)
@@ -469,21 +531,18 @@ async def publish_model(
     caller: Annotated[CallerContext, Depends(require_admin_caller)],
 ) -> PublishResult | JSONResponse:
     """Validate, compile IR, compute embeddings, and atomically publish a domain."""
-    settings: Settings = _require_service(request, "settings", "Settings")
+    _require_service(request, "settings", "Settings")
     model_publisher = _require_service(request, "model_publisher", "Model publisher")
 
-    if is_platform_admin(caller, settings):
-        effective_tenant_id = payload.tenant_id
-    else:
-        if payload.tenant_id is not None and payload.tenant_id != caller.tenant_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "error_code": "TENANT_FORBIDDEN",
-                    "message": "Cannot publish model for another tenant",
-                },
-            )
-        effective_tenant_id = caller.tenant_id
+    if payload.tenant_id is not None and payload.tenant_id != caller.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "TENANT_FORBIDDEN",
+                "message": "Cannot publish model for another tenant",
+            },
+        )
+    effective_tenant_id = caller.tenant_id
 
     try:
         result = await model_publisher.publish(
@@ -501,6 +560,11 @@ async def publish_model(
                 **exc.validation_result.to_dict(),
             },
         )
+    except DomainTenantForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "TENANT_FORBIDDEN", "message": "Domain belongs to another tenant"},
+        ) from exc
     except PublishDatasourceNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -576,3 +640,360 @@ async def list_audit_queries(
         caller=caller,
         is_platform_admin=is_platform_admin(caller, settings),
     )
+
+
+def _csv_safe_cell(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    trimmed = value.lstrip(" \t\r\n")
+    if value[:1] in {"\t", "\r"} or trimmed[:1] in {"=", "+", "-", "@"}:
+        return "'" + value
+    return value
+
+
+def _user_management_store(request: Request) -> Any:
+    store = getattr(request.app.state, "user_management_store", None)
+    if store is None:
+        meta_db = getattr(request.app.state, "meta_db", None)
+        if meta_db is not None:
+            store = UserManagementStore(meta_db)
+            request.app.state.user_management_store = store
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error_code": "USER_STORE_UNAVAILABLE", "message": "User management is unavailable"},
+        )
+    return store
+
+
+def _admin_audit_store(request: Request) -> Any:
+    store = getattr(request.app.state, "admin_audit_store", None)
+    if store is None:
+        meta_db = getattr(request.app.state, "meta_db", None)
+        if meta_db is not None:
+            settings: Settings = _require_service(request, "settings", "Settings")
+            store = AdminAuditStore(
+                meta_db, retention_days=settings.admin_audit_retention_days
+            )
+            request.app.state.admin_audit_store = store
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error_code": "ADMIN_AUDIT_UNAVAILABLE", "message": "Admin audit is unavailable"},
+        )
+    return store
+
+
+async def _published_protected_roles(store: Any) -> set[str]:
+    loader = getattr(store, "list_protected_roles", None)
+    return await loader() if callable(loader) else set()
+
+
+def _validate_role_grants(
+    requested_roles: list[str],
+    existing_roles: tuple[str, ...],
+    caller: CallerContext,
+    settings: Settings,
+    protected_roles: set[str] | None = None,
+) -> None:
+    protected = set(protected_roles or ())
+    protected.update(settings.protected_user_roles)
+    protected.update(settings.platform_admin_roles)
+    protected.update(settings.unbounded_scan_roles)
+    if is_platform_admin(caller, settings):
+        return
+    additions = set(requested_roles) - set(existing_roles)
+    forbidden = {
+        role for role in additions
+        if role not in settings.tenant_delegable_roles or role in protected
+    }
+    if forbidden:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "ROLE_GRANT_FORBIDDEN", "message": "Cannot grant protected or non-delegable role"},
+        )
+
+
+def _raise_user_store_error(exc: Exception) -> None:
+    if isinstance(exc, UserNotFoundError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "USER_NOT_FOUND", "message": "User not found"},
+        ) from exc
+    if isinstance(exc, UserVersionConflictError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error_code": "USER_VERSION_CONFLICT", "message": "User changed; reload before retrying"},
+        ) from exc
+    if isinstance(exc, LastAdminError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error_code": "LAST_ADMIN_REQUIRED", "message": str(exc)},
+        ) from exc
+    if isinstance(exc, DuplicateUsernameError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error_code": "USERNAME_EXISTS", "message": "Username is already in use"},
+        ) from exc
+    if isinstance(exc, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error_code": "INVALID_USER_CHANGE", "message": str(exc)},
+        ) from exc
+    raise exc
+
+
+@router.get("/users", response_model=UserPage)
+async def list_users(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+    q: Annotated[str | None, Query(max_length=128)] = None,
+    tenant_id: Annotated[str | None, Query(max_length=64)] = None,
+    role: Annotated[str | None, Query(max_length=64)] = None,
+    is_active: bool | None = None,
+    sort: Annotated[str, Query(pattern="^(username|created_at|updated_at)$")] = "username",
+    direction: Annotated[str, Query(pattern="^(asc|desc)$")] = "asc",
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> UserPage:
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    if not platform and tenant_id is not None and tenant_id != caller.tenant_id:
+        raise HTTPException(status_code=403, detail={"error_code": "TENANT_FORBIDDEN", "message": "Cannot list another tenant's users"})
+    effective_tenant = tenant_id if platform else caller.tenant_id
+    users, total = await _user_management_store(request).list_users(
+        tenant_id=effective_tenant, query=q, role=role, is_active=is_active,
+        sort=sort, direction=direction, limit=limit, offset=offset,
+        exclude_roles=() if platform else settings.platform_admin_roles,
+    )
+    return UserPage(items=users, total=total, limit=limit, offset=offset)
+
+
+@router.get("/users/tenants", response_model=TenantListResponse)
+async def list_user_tenants(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> TenantListResponse:
+    settings: Settings = _require_service(request, "settings", "Settings")
+    if not is_platform_admin(caller, settings):
+        raise HTTPException(status_code=403, detail={"error_code": "PLATFORM_ADMIN_REQUIRED", "message": "Platform admin required"})
+    return TenantListResponse(items=await _user_management_store(request).list_tenants())
+
+
+@router.post("/users", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
+async def create_local_user(
+    payload: UserCreateRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> UserPublic:
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    if platform and payload.tenant_id is None:
+        raise HTTPException(status_code=422, detail={"error_code": "TENANT_REQUIRED", "message": "Platform admin must select a tenant"})
+    if not platform and payload.tenant_id is not None and payload.tenant_id.strip().lower() != caller.tenant_id:
+        raise HTTPException(status_code=403, detail={"error_code": "TENANT_FORBIDDEN", "message": "Cannot create a user for another tenant"})
+    roles = tuple(payload.roles)
+    store = _user_management_store(request)
+    if platform and payload.tenant_id.strip().lower() not in await store.list_tenants() and not payload.confirm_new_tenant:
+        raise HTTPException(
+            status_code=409,
+            detail={"error_code": "NEW_TENANT_CONFIRMATION_REQUIRED", "message": "Confirm creation of this new tenant"},
+        )
+    protected_roles = await _published_protected_roles(store)
+    _validate_role_grants(list(roles), (), caller, settings, protected_roles)
+    privileged = protected_roles | set(settings.protected_user_roles) | set(settings.platform_admin_roles) | set(settings.unbounded_scan_roles) | set(settings.admin_roles)
+    if set(roles) & privileged and (payload.reason is None or not 10 <= len(payload.reason.strip()) <= 500):
+        raise HTTPException(status_code=422, detail={"error_code": "REASON_REQUIRED", "message": "A reason is required when creating an account with protected roles"})
+    try:
+        created = await store.create_user(
+            username=payload.username, password=payload.password,
+            tenant_id=payload.tenant_id or caller.tenant_id, roles=roles,
+            org_scopes=payload.org_scopes, actor=caller, reason=payload.reason,
+        )
+    except (UserNotFoundError, UserVersionConflictError, LastAdminError, ValueError) as exc:
+        _raise_user_store_error(exc)
+    return created.to_public()
+
+
+@router.get("/users/audit/export", response_model=None)
+async def export_user_admin_audit(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+    tenant_id: Annotated[str | None, Query(max_length=64)] = None,
+    output_format: Annotated[Literal["json", "csv"], Query(alias="format")] = "json",
+    limit: Annotated[int, Query(ge=1, le=1000)] = 1000,
+) -> Response:
+    """Export administrative events; available only to platform administrators."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    if not is_platform_admin(caller, settings):
+        raise HTTPException(
+            status_code=403,
+            detail={"error_code": "PLATFORM_ADMIN_REQUIRED", "message": "Platform admin required"},
+        )
+    page = await _admin_audit_store(request).query(
+        caller_tenant_id=caller.tenant_id, platform_admin=True,
+        tenant_id=tenant_id, limit=limit, offset=0,
+    )
+    if not isinstance(page, AdminAuditPage):
+        page = AdminAuditPage.model_validate(page)
+    if output_format == "json":
+        return JSONResponse(page.model_dump(mode="json"))
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow((
+        "event_id", "tenant_id", "actor_tenant_id", "actor_user_id", "target_user_id",
+        "target_username", "action", "before_state", "after_state", "reason",
+        "trace_id", "outcome", "created_at",
+    ))
+    for event in page.items:
+        writer.writerow(tuple(_csv_safe_cell(value) for value in (
+            event.event_id, event.tenant_id, event.actor_tenant_id, event.actor_user_id,
+            event.target_user_id or "", event.target_username, event.action,
+            json.dumps(event.before_state, separators=(",", ":")) if event.before_state else "",
+            json.dumps(event.after_state, separators=(",", ":")) if event.after_state else "",
+            event.reason or "", event.trace_id, event.outcome, event.created_at.isoformat(),
+        )))
+    return Response(
+        output.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=admin-audit.csv"},
+    )
+
+
+@router.get("/users/{user_id}", response_model=UserPublic)
+async def get_local_user(
+    user_id: UUID,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> UserPublic:
+    settings: Settings = _require_service(request, "settings", "Settings")
+    tenant = None if is_platform_admin(caller, settings) else caller.tenant_id
+    user = await _user_management_store(request).get_user(user_id, tenant_id=tenant)
+    if user is None:
+        raise HTTPException(status_code=404, detail={"error_code": "USER_NOT_FOUND", "message": "User not found"})
+    if not is_platform_admin(caller, settings) and set(user.roles) & set(settings.platform_admin_roles):
+        raise HTTPException(status_code=404, detail={"error_code": "USER_NOT_FOUND", "message": "User not found"})
+    return user.to_public()
+
+
+@router.patch("/users/{user_id}", response_model=UserPublic)
+async def update_local_user(
+    user_id: UUID,
+    payload: UserUpdateRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> UserPublic:
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    tenant = None if platform else caller.tenant_id
+    store = _user_management_store(request)
+    existing = await store.get_user(user_id, tenant_id=tenant)
+    if existing is None or (not platform and set(existing.roles) & set(settings.platform_admin_roles)):
+        raise HTTPException(status_code=404, detail={"error_code": "USER_NOT_FOUND", "message": "User not found"})
+    if existing.username == caller.user_id:
+        raise HTTPException(status_code=403, detail={"error_code": "SELF_ADMIN_CHANGE_FORBIDDEN", "message": "Use self-service password change"})
+    changes = {
+        key: getattr(payload, key)
+        for key in ("roles", "org_scopes", "tenant_id", "is_active")
+        if key in payload.model_fields_set and getattr(payload, key) is not None
+    }
+    if "tenant_id" in changes and not platform:
+        raise HTTPException(status_code=403, detail={"error_code": "TENANT_FORBIDDEN", "message": "Only platform admins may move users"})
+    if "tenant_id" in changes and changes["tenant_id"].strip().lower() == existing.tenant_id.lower():
+        changes.pop("tenant_id")
+    tenant_change = "tenant_id" in changes and changes["tenant_id"].strip().lower() != existing.tenant_id.lower()
+    if tenant_change and existing.last_login_at is not None:
+        raise HTTPException(status_code=409, detail={"error_code": "USER_TENANT_MOVE_NOT_ALLOWED", "message": "A user who has signed in cannot be moved to another tenant"})
+    if tenant_change and changes["tenant_id"].strip().lower() not in await store.list_tenants() and not payload.confirm_new_tenant:
+        raise HTTPException(status_code=409, detail={"error_code": "NEW_TENANT_CONFIRMATION_REQUIRED", "message": "Confirm creation of this new tenant"})
+    protected_roles = await _published_protected_roles(store)
+    privileged = protected_roles | set(settings.protected_user_roles) | set(settings.platform_admin_roles) | set(settings.unbounded_scan_roles) | set(settings.admin_roles)
+    protected_role_change = "roles" in changes and bool((set(changes["roles"]) ^ set(existing.roles)) & privileged)
+    disabling = existing.is_active and changes.get("is_active") is False
+    if (tenant_change or protected_role_change or disabling) and (
+        payload.reason is None or not 10 <= len(payload.reason.strip()) <= 500
+    ):
+        raise HTTPException(status_code=422, detail={"error_code": "REASON_REQUIRED", "message": "A reason is required for this account change"})
+    if "roles" in changes:
+        _validate_role_grants(changes["roles"], existing.roles, caller, settings, protected_roles)
+    try:
+        updated = await store.update_user(
+            user_id, expected_version=payload.version, actor=caller,
+            admin_roles=settings.admin_roles, platform_roles=settings.platform_admin_roles,
+            changes=changes, reason=payload.reason,
+        )
+    except (UserNotFoundError, UserVersionConflictError, LastAdminError, ValueError) as exc:
+        _raise_user_store_error(exc)
+    return updated.to_public()
+
+
+@router.post("/users/{user_id}/reset-password", response_model=UserPublic)
+async def reset_local_user_password(
+    user_id: UUID,
+    payload: UserPasswordResetRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> UserPublic:
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    user = await _user_management_store(request).get_user(
+        user_id, tenant_id=None if platform else caller.tenant_id
+    )
+    if user is None or user.username == caller.user_id or (
+        not platform and set(user.roles) & set(settings.platform_admin_roles)
+    ):
+        raise HTTPException(status_code=404 if user is None else 403, detail={"error_code": "USER_NOT_FOUND", "message": "User not found or cannot be managed"})
+    try:
+        updated = await _user_management_store(request).reset_password(
+            user_id, password=payload.password, expected_version=payload.version,
+            actor=caller, reason=payload.reason,
+        )
+    except (UserNotFoundError, UserVersionConflictError, LastAdminError, ValueError) as exc:
+        _raise_user_store_error(exc)
+    return updated.to_public()
+
+
+@router.post("/users/{user_id}/revoke-sessions", response_model=UserPublic)
+async def revoke_local_user_sessions(
+    user_id: UUID,
+    payload: UserRevokeSessionsRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> UserPublic:
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    user = await _user_management_store(request).get_user(
+        user_id, tenant_id=None if platform else caller.tenant_id
+    )
+    if user is None or user.username == caller.user_id or (
+        not platform and set(user.roles) & set(settings.platform_admin_roles)
+    ):
+        raise HTTPException(status_code=404 if user is None else 403, detail={"error_code": "USER_NOT_FOUND", "message": "User not found or cannot be managed"})
+    try:
+        updated = await _user_management_store(request).revoke_sessions(
+            user_id, expected_version=payload.version, actor=caller, reason=payload.reason
+        )
+    except (UserNotFoundError, UserVersionConflictError, LastAdminError, ValueError) as exc:
+        _raise_user_store_error(exc)
+    return updated.to_public()
+
+
+@router.get("/users/{user_id}/audit-events", response_model=AdminAuditPage)
+async def list_user_admin_audit(
+    user_id: UUID,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AdminAuditPage:
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    target = await _user_management_store(request).get_user(
+        user_id, tenant_id=None if platform else caller.tenant_id
+    )
+    if target is None or (not platform and set(target.roles) & set(settings.platform_admin_roles)):
+        raise HTTPException(status_code=404, detail={"error_code": "USER_NOT_FOUND", "message": "User not found"})
+    page = await _admin_audit_store(request).query(
+        caller_tenant_id=caller.tenant_id, platform_admin=platform,
+        target_user_id=user_id, limit=limit, offset=offset,
+    )
+    return page if isinstance(page, AdminAuditPage) else AdminAuditPage.model_validate(page)

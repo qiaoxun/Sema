@@ -8,6 +8,10 @@ import {
 import {
   apiFetch,
   type AuditQueryPage,
+  type AdminAuditPage,
+  type ManagedUser,
+  type ManagedUserPage,
+  type ManagedUsersQuery,
   type ConnectionTestResponse,
   type DatasourcePublic,
   type DialectName,
@@ -94,6 +98,37 @@ export interface AuditQueryParams {
   offset?: number;
 }
 
+export interface CreateManagedUserInput {
+  username: string;
+  password: string;
+  tenant_id?: string;
+  confirm_new_tenant?: boolean;
+  roles: string[];
+  org_scopes: string[];
+  reason?: string;
+}
+
+export interface UpdateManagedUserInput {
+  version: number;
+  roles?: string[];
+  org_scopes?: string[];
+  tenant_id?: string;
+  confirm_new_tenant?: boolean;
+  is_active?: boolean;
+  reason?: string;
+}
+
+export interface ResetManagedUserPasswordInput {
+  version: number;
+  password: string;
+  reason: string;
+}
+
+export interface RevokeManagedUserSessionsInput {
+  version: number;
+  reason: string;
+}
+
 export const adminKeys = {
   all: ['admin'] as const,
   datasources: () => ['admin', 'datasources'] as const,
@@ -103,6 +138,10 @@ export const adminKeys = {
   modelVersions: (domain: string) => ['admin', 'models', domain, 'versions'] as const,
   modelExport: (domain: string) => ['admin', 'models', domain, 'export'] as const,
   audit: (params: AuditQueryParams = {}) => ['admin', 'audit', params] as const,
+  users: (params: ManagedUsersQuery = {}) => ['admin', 'users', params] as const,
+  user: (id: string) => ['admin', 'users', id] as const,
+  userAudit: (id: string, limit = 25, offset = 0) => ['admin', 'users', id, 'audit', limit, offset] as const,
+  tenants: () => ['admin', 'users', 'tenants'] as const,
 };
 
 // ---------------------------------------------------------------------------
@@ -227,6 +266,63 @@ export function queryAuditLogs(params: AuditQueryParams = {}): Promise<AuditQuer
   }
   const qs = sp.toString();
   return apiFetch<AuditQueryPage>(`/api/v1/admin/audit/queries${qs ? `?${qs}` : ''}`);
+}
+
+export function queryManagedUsers(params: ManagedUsersQuery = {}): Promise<ManagedUserPage> {
+  const sp = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') sp.set(key, String(value));
+  }
+  const qs = sp.toString();
+  return apiFetch<ManagedUserPage>(`/api/v1/admin/users${qs ? `?${qs}` : ''}`);
+}
+
+export function queryManagedUser(userId: string): Promise<ManagedUser> {
+  return apiFetch<ManagedUser>(`/api/v1/admin/users/${encodeURIComponent(userId)}`);
+}
+
+export function queryUserTenants(): Promise<{ items: string[] }> {
+  return apiFetch<{ items: string[] }>('/api/v1/admin/users/tenants');
+}
+
+export function createManagedUser(payload: CreateManagedUserInput): Promise<ManagedUser> {
+  return apiFetch<ManagedUser>('/api/v1/admin/users', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export function updateManagedUser(userId: string, payload: UpdateManagedUserInput): Promise<ManagedUser> {
+  return apiFetch<ManagedUser>(`/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH', body: JSON.stringify(payload),
+  });
+}
+
+export function resetManagedUserPassword(userId: string, payload: ResetManagedUserPasswordInput): Promise<ManagedUser> {
+  return apiFetch<ManagedUser>(`/api/v1/admin/users/${encodeURIComponent(userId)}/reset-password`, {
+    method: 'POST', body: JSON.stringify(payload),
+  });
+}
+
+export function revokeManagedUserSessions(userId: string, payload: RevokeManagedUserSessionsInput): Promise<ManagedUser> {
+  return apiFetch<ManagedUser>(`/api/v1/admin/users/${encodeURIComponent(userId)}/revoke-sessions`, {
+    method: 'POST', body: JSON.stringify(payload),
+  });
+}
+
+export function queryUserAdminAudit(userId: string, limit = 25, offset = 0): Promise<AdminAuditPage> {
+  return apiFetch<AdminAuditPage>(
+    `/api/v1/admin/users/${encodeURIComponent(userId)}/audit-events?limit=${limit}&offset=${offset}`,
+  );
+}
+
+export function exportUserAdminAudit(tenantId?: string): Promise<AdminAuditPage> {
+  const params = new URLSearchParams({ format: 'json', limit: '1000' });
+  if (tenantId) params.set('tenant_id', tenantId);
+  return apiFetch<AdminAuditPage>(`/api/v1/admin/users/audit/export?${params.toString()}`);
+}
+
+export function exportUserAdminAuditCsv(tenantId?: string): Promise<string> {
+  const params = new URLSearchParams({ format: 'csv', limit: '1000' });
+  if (tenantId) params.set('tenant_id', tenantId);
+  return apiFetch<string>(`/api/v1/admin/users/audit/export?${params.toString()}`);
 }
 
 // ---------------------------------------------------------------------------

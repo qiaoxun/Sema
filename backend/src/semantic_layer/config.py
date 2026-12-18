@@ -1,9 +1,11 @@
+import ipaddress
 import json
 from typing import Annotated, Any, Self
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+_DEFAULT_DEV_BOOTSTRAP_PASSWORD = "local-console-change-2026"
 _DEFAULT_CORS_ALLOWED_ORIGINS: tuple[str, ...] = (
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -93,27 +95,90 @@ class Settings(BaseSettings):
     jwt_algorithms: tuple[str, ...] = ("HS256",)
     hmac_secret: SecretStr | None = None
     hmac_timestamp_skew_sec: float = Field(default=60.0, gt=0)
+    trusted_proxy_ips: Annotated[tuple[str, ...], NoDecode] = ()
     unbounded_scan_roles: Annotated[tuple[str, ...], NoDecode] = ()
     hide_sql_roles: Annotated[tuple[str, ...], NoDecode] = ()
     admin_roles: Annotated[tuple[str, ...], NoDecode] = ("admin", "semantic_admin")
     platform_admin_roles: Annotated[tuple[str, ...], NoDecode] = ("platform_admin",)
     jwt_issuer: str | None = None
     jwt_audience: str | None = None
+    login_token_ttl_sec: int = Field(default=28_800, ge=60, le=604_800)
+    login_rate_limit_max_attempts: int = Field(default=10, ge=1)
+    login_rate_limit_window_sec: int = Field(default=60, ge=1)
+    development_mode: bool = False
+    admin_audit_retention_days: int = Field(default=365, ge=1)
+    tenant_delegable_roles: Annotated[
+        tuple[str, ...], NoDecode
+    ] = ("viewer", "analyst", "auditor", "admin", "semantic_admin")
+    protected_user_roles: Annotated[tuple[str, ...], NoDecode] = ("platform_admin",)
+    bootstrap_admin_username: str | None = None
+    bootstrap_admin_password: SecretStr | None = None
+    bootstrap_admin_tenant_id: str = "default"
+    bootstrap_admin_roles: Annotated[tuple[str, ...], NoDecode] = ("admin", "platform_admin")
     strict_readonly_check: bool = True
 
     cors_allowed_origins: Annotated[tuple[str, ...], NoDecode] = _DEFAULT_CORS_ALLOWED_ORIGINS
 
     @field_validator(
+        "trusted_proxy_ips",
         "unbounded_scan_roles",
         "hide_sql_roles",
         "admin_roles",
         "platform_admin_roles",
+        "bootstrap_admin_roles",
+        "tenant_delegable_roles",
+        "protected_user_roles",
         "cors_allowed_origins",
         mode="before",
     )
     @classmethod
     def parse_role_list(cls, value: Any) -> tuple[str, ...]:
         return parse_string_list(value)
+
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def validate_trusted_proxy_ips(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        try:
+            return tuple(str(ipaddress.ip_network(item, strict=False)) for item in value)
+        except ValueError as exc:
+            raise ValueError("trusted_proxy_ips must contain valid IP addresses or CIDRs") from exc
+
+    @field_validator("bootstrap_admin_username", mode="before")
+    @classmethod
+    def normalize_bootstrap_username(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @field_validator("bootstrap_admin_password", mode="before")
+    @classmethod
+    def normalize_bootstrap_password(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, SecretStr):
+            raw = value.get_secret_value()
+        else:
+            raw = str(value)
+        return value if raw.strip() else None
+
+    @model_validator(mode="after")
+    def validate_bootstrap_admin(self) -> Self:
+        has_username = self.bootstrap_admin_username is not None
+        has_password = self.bootstrap_admin_password is not None
+        if has_username != has_password:
+            raise ValueError(
+                "configure both bootstrap_admin_username and bootstrap_admin_password"
+            )
+        if has_username and not self.bootstrap_admin_tenant_id.strip():
+            raise ValueError("bootstrap_admin_tenant_id must not be empty")
+        if (
+            not self.development_mode
+            and self.bootstrap_admin_password is not None
+            and self.bootstrap_admin_password.get_secret_value() == _DEFAULT_DEV_BOOTSTRAP_PASSWORD
+        ):
+            raise ValueError("the built-in development bootstrap password requires development_mode")
+        return self
 
     @model_validator(mode="after")
     def validate_jwt_configuration(self) -> Self:

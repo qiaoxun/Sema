@@ -26,6 +26,11 @@ services:
       SL_META_DB_DSN: "${SL_META_DB_DSN:-postgresql://semantic:semantic@postgres:5432/semantic_layer}"
       SL_MASTER_KEY: "${SL_MASTER_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}"
       SL_JWT_SECRET: "${SL_JWT_SECRET:-semantic-layer-local-dev-jwt-secret-key-32bytes}"
+      SL_BOOTSTRAP_ADMIN_USERNAME: "${SL_BOOTSTRAP_ADMIN_USERNAME:-admin}"
+      SL_BOOTSTRAP_ADMIN_PASSWORD: "${SL_BOOTSTRAP_ADMIN_PASSWORD:-local-console-change-2026}"
+      SL_DEVELOPMENT_MODE: "${SL_DEVELOPMENT_MODE:-true}"
+      SL_BOOTSTRAP_ADMIN_TENANT_ID: "${SL_BOOTSTRAP_ADMIN_TENANT_ID:-default}"
+      SL_BOOTSTRAP_ADMIN_ROLES: "${SL_BOOTSTRAP_ADMIN_ROLES:-admin,platform_admin}"
       SL_AUTO_MIGRATE: "true"
       SL_CORS_ALLOWED_ORIGINS: "${SL_CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}"
 

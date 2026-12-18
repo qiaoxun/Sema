@@ -58,6 +58,22 @@ class FakeCursor:
             self._rows = []
         elif "FROM pg_inherits" in normalized or "pg_class" in normalized:
             self._rows = [(name,) for name in sorted(self.conn.db.partitions)]
+        elif normalized.startswith('CREATE TABLE IF NOT EXISTS "admin_audit_events_'):
+            name = normalized.split('"')[1]
+            self.conn.db.partitions.add(name)
+            self._rows = []
+        elif normalized.startswith("CREATE TABLE IF NOT EXISTS admin_audit_events_"):
+            name = normalized.split()[5]
+            self.conn.db.partitions.add(name)
+            self._rows = []
+        elif normalized.startswith('DROP TABLE IF EXISTS "admin_audit_events_'):
+            name = normalized.split('"')[1]
+            self.conn.db.partitions.discard(name)
+            self._rows = []
+        elif normalized.startswith("DROP TABLE IF EXISTS admin_audit_events_"):
+            name = normalized.split()[4]
+            self.conn.db.partitions.discard(name)
+            self._rows = []
         elif normalized.startswith('CREATE TABLE IF NOT EXISTS "query_audit_logs_'):
             name = normalized.split('"')[1]
             self.conn.db.partitions.add(name)
@@ -140,12 +156,16 @@ def test_settings_spec06_defaults_and_role_parsing() -> None:
     assert defaults.audit_batch_size == 500
     assert defaults.audit_flush_interval_sec == 2.0
     assert defaults.audit_retention_days == 30
+    assert defaults.admin_audit_retention_days == 365
+    assert defaults.trusted_proxy_ips == ()
+    assert defaults.tenant_delegable_roles == ("viewer", "analyst", "auditor", "admin", "semantic_admin")
     assert defaults.otel_service_name == "semantic-layer"
     assert defaults.otel_exporter_otlp_endpoint is None
 
     cfg = _base_settings(
         admin_roles="admin, semantic_admin, ops_admin",
         platform_admin_roles='["platform_admin", "super_admin"]',
+        trusted_proxy_ips="10.0.0.0/8,192.0.2.1",
         master_key_id="v2",
         master_keys_json='{"v1":"AAAA","v2":"BBBB"}',
         auto_migrate=True,
@@ -154,6 +174,7 @@ def test_settings_spec06_defaults_and_role_parsing() -> None:
     )
     assert cfg.admin_roles == ("admin", "semantic_admin", "ops_admin")
     assert cfg.platform_admin_roles == ("platform_admin", "super_admin")
+    assert cfg.trusted_proxy_ips == ("10.0.0.0/8", "192.0.2.1/32")
     assert cfg.master_key_id == "v2"
     assert cfg.master_keys_json is not None
     assert cfg.auto_migrate is True
@@ -176,6 +197,8 @@ def test_settings_spec06_validation_bounds() -> None:
         _base_settings(audit_flush_interval_sec=0)
     with pytest.raises(ValidationError):
         _base_settings(admin_roles="[bad-json")
+    with pytest.raises(ValidationError):
+        _base_settings(trusted_proxy_ips="not-an-ip")
 
 
 def test_discover_initial_migration_sql() -> None:

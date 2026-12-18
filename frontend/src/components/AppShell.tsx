@@ -12,6 +12,7 @@ import {
   Shield,
   Sun,
   Terminal,
+  Users,
 } from 'lucide-react';
 import { useEffect, useState, type ComponentType, type ReactNode } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
@@ -34,6 +35,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/models', labelKey: 'nav.models', icon: FileCode2, adminOnly: true, code: '02' },
   { to: '/playground', labelKey: 'nav.playground', icon: Terminal, adminOnly: false, code: '03' },
   { to: '/audit', labelKey: 'nav.audit', icon: ScrollText, adminOnly: true, code: '04' },
+  { to: '/users', labelKey: 'nav.users', icon: Users, adminOnly: true, code: '05' },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {

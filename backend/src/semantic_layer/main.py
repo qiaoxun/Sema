@@ -40,14 +40,18 @@ from semantic_layer.retrieval.search import (
     PostgresSemanticAssetStore,
 )
 from semantic_layer.service.agent_service import AgentToolService, AuditSink
+from semantic_layer.storage.admin_audit import AdminAuditStore
 from semantic_layer.storage.audit import AsyncPostgresAuditSink, PostgresAuditQueryStore
 from semantic_layer.storage.crawler import SchemaCrawler
 from semantic_layer.storage.datasources import PostgresDatasourceStore
 from semantic_layer.storage.db import MetadataDB
 from semantic_layer.storage.enum_store import PostgresEnumSampleStore
 from semantic_layer.storage.ir_cache import DomainIRCache, PostgresPublishedDomainStore
+from semantic_layer.storage.login_rate_limiter import PostgresLoginRateLimiter
 from semantic_layer.storage.migrations import MigrationRunner
 from semantic_layer.storage.publisher import ModelPublisher
+from semantic_layer.storage.user_management import UserManagementStore
+from semantic_layer.storage.users import PostgresUserStore, ensure_bootstrap_admin
 
 logger = structlog.get_logger(__name__)
 
@@ -132,6 +136,9 @@ def create_app(
             else mcp.settings.stateless_http
         ),
         settings=settings,
+        user_store_provider=lambda: (
+            getattr(app_holder[0].state, "user_store", None) if app_holder else None
+        ),
     )
 
     @asynccontextmanager
@@ -168,6 +175,20 @@ def create_app(
             flush_interval_sec=active_settings.audit_flush_interval_sec,
         )
         audit_query_store = PostgresAuditQueryStore(meta_db)
+        admin_audit_store = AdminAuditStore(
+            meta_db, retention_days=active_settings.admin_audit_retention_days
+        )
+        user_management_store = UserManagementStore(meta_db)
+        user_store = PostgresUserStore(meta_db)
+        login_rate_limiter = PostgresLoginRateLimiter(
+            meta_db,
+            capacity=active_settings.login_rate_limit_max_attempts,
+            refill_per_sec=(
+                active_settings.login_rate_limit_max_attempts
+                / active_settings.login_rate_limit_window_sec
+            ),
+            key=active_settings.master_key.get_secret_value(),
+        )
 
         store = PostgresPublishedDomainStore(meta_db)
         ir_cache = DomainIRCache(
@@ -203,6 +224,10 @@ def create_app(
         app_instance.state.model_publisher = model_publisher
         app_instance.state.audit_sink = audit_sink
         app_instance.state.audit_query_store = audit_query_store
+        app_instance.state.admin_audit_store = admin_audit_store
+        app_instance.state.user_management_store = user_management_store
+        app_instance.state.user_store = user_store
+        app_instance.state.login_rate_limiter = login_rate_limiter
         app_instance.state.ir_cache = ir_cache
         app_instance.state.compute_executor = compute_executor
         app_instance.state.mcp = mcp
@@ -219,6 +244,19 @@ def create_app(
                 ensure_partitions = getattr(runner, "ensure_monthly_partitions", None)
                 if callable(ensure_partitions):
                     await ensure_partitions()
+                ensure_admin_partitions = getattr(
+                    runner, "ensure_admin_audit_partitions", None
+                )
+                if callable(ensure_admin_partitions):
+                    await ensure_admin_partitions()
+                    drop_admin_partitions = getattr(
+                        runner, "drop_expired_admin_audit_partitions", None
+                    )
+                    if callable(drop_admin_partitions):
+                        await drop_admin_partitions(
+                            retention_days=active_settings.admin_audit_retention_days
+                        )
+            await ensure_bootstrap_admin(user_store, active_settings)
             await audit_sink.start()
             await ir_cache.start()
             async with mcp.session_manager.run():

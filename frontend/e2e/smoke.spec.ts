@@ -151,6 +151,23 @@ async function installApiMocks(page: Page) {
     const pathname = url.pathname;
     const method = request.method().toUpperCase();
 
+    if (pathname === '/api/v1/auth/login' && method === 'POST') {
+      const payload = request.postDataJSON() as { username?: string; password?: string } | null;
+      if (payload?.username === 'admin' && payload?.password === 'local-console-change-2026') {
+        return fulfillJson(route, {
+          access_token: 'e2e-admin-jwt',
+          token_type: 'bearer',
+          expires_in: 28800,
+          caller: CALLER_ADMIN,
+        });
+      }
+      return fulfillJson(
+        route,
+        { detail: { error_code: 'INVALID_CREDENTIALS', message: 'Invalid username or password' } },
+        401,
+      );
+    }
+
     if (pathname === '/api/v1/auth/me') {
       const authHeader = request.headers()['authorization'];
       if (authHeader === 'Bearer e2e-admin-jwt') {
@@ -368,11 +385,12 @@ test('full console smoke flow: Login -> Overview -> DataSources -> Models -> Pla
 
   await installApiMocks(page);
 
-  // 1. Login Page (default zh-CN)
+  // 1. Login Page (default zh-CN, username/password primary tab)
   await page.goto('/');
   await expect(page.getByRole('heading', { name: '语义层控制台登录' })).toBeVisible();
 
-  await page.locator('#bearer-token-input').fill('e2e-admin-jwt');
+  await page.locator('#username-input').fill('admin');
+  await page.locator('#password-input').fill('local-console-change-2026');
   await page.locator('button[type="submit"]').click();
 
   // 2. Overview Page: health probes + counters

@@ -18,6 +18,14 @@ export interface CallerIdentity {
   trace_id: string;
   is_admin: boolean;
   is_platform_admin: boolean;
+  must_change_password?: boolean;
+}
+
+export interface LoginResponse {
+  access_token: string;
+  token_type: 'bearer';
+  expires_in: number;
+  caller: CallerIdentity;
 }
 
 export interface DatasourcePublic {
@@ -73,7 +81,6 @@ export interface DomainSummary {
   published_version_id: string | null;
   version_num: number | null;
   checksum_sha256: string | null;
-  allowed_tenants: string[];
   updated_at: string | null;
 }
 
@@ -139,6 +146,62 @@ export interface AuditQueryPage {
   limit: number;
   offset: number;
 }
+
+export interface ManagedUser {
+  id: string;
+  username: string;
+  tenant_id: string;
+  roles: string[];
+  org_scopes: string[];
+  is_active: boolean;
+  must_change_password: boolean;
+  version: number;
+  last_login_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ManagedUserPage {
+  items: ManagedUser[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AdminAuditEvent {
+  event_id: string;
+  tenant_id: string;
+  actor_tenant_id: string;
+  actor_user_id: string;
+  target_user_id: string | null;
+  target_username: string;
+  action: string;
+  before_state: Record<string, unknown> | null;
+  after_state: Record<string, unknown> | null;
+  reason: string | null;
+  trace_id: string;
+  outcome: 'success' | 'failure';
+  created_at: string;
+}
+
+export interface AdminAuditPage {
+  items: AdminAuditEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ManagedUsersQuery {
+  q?: string;
+  tenant_id?: string;
+  role?: string;
+  is_active?: boolean;
+  sort?: 'username' | 'created_at' | 'updated_at';
+  direction?: 'asc' | 'desc';
+  limit?: number;
+  offset?: number;
+}
+
 
 export interface SearchEntityHit {
   domain: string;

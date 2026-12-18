@@ -3,6 +3,7 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from fastapi import HTTPException
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -17,11 +18,13 @@ from semantic_layer.auth.context import (
     CallerContext,
     _safe_trace_id,
     caller_context_scope,
+    enforce_password_change_gate,
     extract_caller_context,
     get_current_caller,
     require_authenticated,
     reset_current_caller,
     set_current_caller,
+    validate_local_caller,
 )
 from semantic_layer.config import (
     Settings,
@@ -287,10 +290,12 @@ class _AuthContextMiddleware:
         app: ASGIApp,
         settings: Settings | None,
         caller_context: CallerContext | None = None,
+        user_store_provider: Callable[[], Any | None] | None = None,
     ) -> None:
         self.app = app
         self.settings = settings
         self.caller_context = caller_context
+        self.user_store_provider = user_store_provider
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in {"http", "websocket"}:
@@ -310,6 +315,7 @@ class _AuthContextMiddleware:
             request.headers.get("x-trace-id") or request.headers.get("traceparent")
         )
         auth_error: AuthError | None = None
+        http_error: HTTPException | None = None
         context: CallerContext | None = None
         with trace_span(
             "auth",
@@ -344,19 +350,36 @@ class _AuthContextMiddleware:
                             status.HTTP_503_SERVICE_UNAVAILABLE,
                         )
                     context = extract_caller_context(request, configured_settings)
+                if self.user_store_provider is not None:
+                    context = await validate_local_caller(
+                        request, context, self.user_store_provider()
+                    )
+                else:
+                    context = await validate_local_caller(request, context)
+                enforce_password_change_gate(request, context)
                 auth_span.set_attribute("sl.trace_id", context.trace_id)
             except AuthError as exc:
                 auth_error = exc
                 auth_span.record_exception(exc)
                 auth_span.set_status(Status(StatusCode.ERROR, "AuthError"))
+            except HTTPException as exc:
+                http_error = exc
+                auth_span.record_exception(exc)
+                auth_span.set_status(Status(StatusCode.ERROR, "AuthError"))
 
-        if auth_error is not None or context is None:
+        if auth_error is not None or http_error is not None or context is None:
             from starlette.responses import JSONResponse
 
-            assert auth_error is not None
+            if http_error is not None:
+                body = {"detail": http_error.detail}
+                code = http_error.status_code
+            else:
+                assert auth_error is not None
+                body = {"detail": auth_error.detail}
+                code = auth_error.status_code
             await JSONResponse(
-                {"detail": auth_error.detail},
-                status_code=auth_error.status_code,
+                body,
+                status_code=code,
                 headers={"X-Trace-Id": incoming_trace_id},
             )(scope, receive, send)
             return
@@ -431,8 +454,19 @@ def create_mcp_server(
     async def _run_tool(
         call: Callable[[AgentToolService, CallerContext], Awaitable[BaseModel]],
     ) -> dict[str, Any]:
+        transport_caller = get_current_caller()
         with caller_context_scope(caller_context):
             caller = require_authenticated()
+            if caller.auth_type == "local":
+                if (
+                    transport_caller is None
+                    or transport_caller.auth_type != "local"
+                    or transport_caller.local_user_id != caller.local_user_id
+                    or transport_caller.auth_version != caller.auth_version
+                ):
+                    raise ToolError("Local user tokens require validation by the MCP HTTP auth middleware")
+                if caller.must_change_password:
+                    raise ToolError("PASSWORD_CHANGE_REQUIRED")
             service = _resolve_service(caller)
             try:
                 response = await call(service, caller)
@@ -557,6 +591,7 @@ def create_mcp_http_app(
     *,
     settings: Settings | None = None,
     caller_context: CallerContext | None = None,
+    user_store_provider: Callable[[], Any | None] | None = None,
 ) -> Starlette:
     """Build Streamable HTTP and bind request or pinned caller context."""
     # FastMCP reads these settings while constructing the transport app. Apply
@@ -565,7 +600,9 @@ def create_mcp_http_app(
     mcp.settings.transport_security = _transport_security(settings)
     mcp.settings.stateless_http = stateless_http
     app = mcp.streamable_http_app()
-    authenticated_app = _AuthContextMiddleware(app, settings, caller_context)
+    authenticated_app = _AuthContextMiddleware(
+        app, settings, caller_context, user_store_provider
+    )
     return _McpBoundaryMiddleware(
         SqlRedactionMiddleware(authenticated_app, settings=settings, mcp_only=True)
     )  # type: ignore[return-value]

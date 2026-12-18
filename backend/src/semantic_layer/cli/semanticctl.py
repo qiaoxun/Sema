@@ -38,7 +38,9 @@ http_client_factory: HttpClientFactory = _default_http_client_factory
 
 app = typer.Typer(name="semanticctl", help="SemanticLayer GitOps & admin CLI")
 db_app = typer.Typer(help="Metadata database migration and audit partition maintenance")
+user_app = typer.Typer(help="Manage local console/API username-password user accounts")
 app.add_typer(db_app, name="db")
+app.add_typer(user_app, name="user")
 
 
 def _format_issue_location(issue: ValidationIssue) -> str:
@@ -260,6 +262,9 @@ def db_migrate(
             ensure_partitions = getattr(runner, "ensure_monthly_partitions", None)
             if callable(ensure_partitions):
                 await ensure_partitions()
+            ensure_admin_partitions = getattr(runner, "ensure_admin_audit_partitions", None)
+            if callable(ensure_admin_partitions):
+                await ensure_admin_partitions()
             return applied_versions
         finally:
             await meta_db.close()
@@ -282,6 +287,15 @@ def db_maintain(
             help="Retention window in days for monthly audit log partitions",
         ),
     ] = 30,
+    admin_retention_days: Annotated[
+        int,
+        typer.Option(
+            "--admin-retention-days",
+            envvar="SL_ADMIN_AUDIT_RETENTION_DAYS",
+            min=1,
+            help="Retention window for account-administration audit events",
+        ),
+    ] = 365,
     months_ahead: Annotated[
         int,
         typer.Option(
@@ -295,27 +309,38 @@ def db_maintain(
         typer.Option("--dsn", envvar="SL_META_DB_DSN", help="Metadata PostgreSQL DSN"),
     ] = None,
 ) -> None:
-    """Pre-create monthly query_audit_logs partitions and drop expired ones."""
+    """Maintain monthly query and administration audit partitions."""
     resolved_dsn = _resolve_dsn(dsn)
 
-    async def _run() -> tuple[list[str], list[str]]:
+    async def _run() -> tuple[list[str], list[str], list[str], list[str]]:
         meta_db = MetadataDB(dsn=resolved_dsn)
         await meta_db.open()
         try:
             runner = MigrationRunner(meta_db)
             ensured = await runner.ensure_monthly_partitions(months_ahead=months_ahead)
             dropped = await runner.drop_expired_partitions(retention_days=retention_days)
-            return ensured, dropped
+            ensure_admin = getattr(runner, "ensure_admin_audit_partitions", None)
+            ensured_admin = (
+                await ensure_admin(months_ahead=months_ahead) if callable(ensure_admin) else []
+            )
+            drop_admin = getattr(runner, "drop_expired_admin_audit_partitions", None)
+            dropped_admin = (
+                await drop_admin(retention_days=admin_retention_days) if callable(drop_admin) else []
+            )
+            return ensured, dropped, ensured_admin, dropped_admin
         finally:
             await meta_db.close()
 
-    ensured, dropped = asyncio.run(_run())
+    ensured, dropped, ensured_admin, dropped_admin = asyncio.run(_run())
     typer.echo(
         json.dumps(
             {
                 "ensured_partitions": ensured,
                 "dropped_partitions": dropped,
+                "admin_ensured_partitions": ensured_admin,
+                "admin_dropped_partitions": dropped_admin,
                 "retention_days": retention_days,
+                "admin_retention_days": admin_retention_days,
             },
             indent=2,
         )
@@ -345,6 +370,197 @@ def rotate_keys(
 
     rotated = asyncio.run(_run())
     typer.echo(f"Rotated credentials for {rotated} datasource(s).")
+
+
+def _resolve_password(password: str | None) -> str:
+    if password is not None:
+        if not password:
+            typer.echo("Password must not be empty.", err=True)
+            raise typer.Exit(code=1)
+        return password
+    prompted = typer.prompt("Password", hide_input=True, confirmation_prompt=True)
+    if not prompted:
+        typer.echo("Password must not be empty.", err=True)
+        raise typer.Exit(code=1)
+    return str(prompted)
+
+
+def _resolve_reason(reason: str | None) -> str:
+    resolved = reason if reason is not None else typer.prompt("Reason")
+    cleaned = resolved.strip()
+    if not 10 <= len(cleaned) <= 500:
+        typer.echo("Reason must be between 10 and 500 characters.", err=True)
+        raise typer.Exit(code=1)
+    return cleaned
+
+
+def _user_api_request(server_url: str, token: str | None, method: str, path: str, **kwargs: Any) -> Any:
+    if not server_url.strip() or not token or not token.strip():
+        typer.echo("User commands require --server-url and --token (or SL_SERVER_URL/SL_ADMIN_TOKEN).", err=True)
+        raise typer.Exit(code=1)
+    return _request_json(server_url, token, method, path, **kwargs)
+
+
+@user_app.command("list")
+def user_list(
+    tenant_id: Annotated[str | None, typer.Option("--tenant-id")] = None,
+    query: Annotated[str | None, typer.Option("--search")] = None,
+    role: Annotated[str | None, typer.Option("--role")] = None,
+    active: Annotated[bool | None, typer.Option("--active/--inactive")] = None,
+    limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 25,
+    offset: Annotated[int, typer.Option("--offset", min=0)] = 0,
+    server_url: Annotated[str, typer.Option("--server-url", envvar="SL_SERVER_URL")] = "",
+    token: Annotated[str | None, typer.Option("--token", envvar="SL_ADMIN_TOKEN")] = None,
+) -> None:
+    """List local accounts through the authenticated Admin API."""
+    params = {k: v for k, v in {
+        "tenant_id": tenant_id, "q": query, "role": role,
+        "is_active": active, "limit": limit, "offset": offset,
+    }.items() if v is not None}
+    payload = _user_api_request(server_url, token, "GET", "/api/v1/admin/users", params=params)
+    typer.echo(json.dumps(payload, indent=2))
+
+
+@user_app.command("create")
+def user_create(
+    username: Annotated[str, typer.Argument()],
+    tenant_id: Annotated[str | None, typer.Option("--tenant-id")] = None,
+    roles: Annotated[list[str] | None, typer.Option("--roles", help="Role(s), repeatable or comma-separated")] = None,
+    org_scopes: Annotated[list[str] | None, typer.Option("--org-scopes", help="Scope(s), repeatable or comma-separated")] = None,
+    password: Annotated[str | None, typer.Option("--password", envvar="SL_USER_PASSWORD")] = None,
+    confirm_new_tenant: Annotated[bool, typer.Option("--confirm-new-tenant")] = False,
+    reason: Annotated[str | None, typer.Option("--reason")] = None,
+    server_url: Annotated[str, typer.Option("--server-url", envvar="SL_SERVER_URL")] = "",
+    token: Annotated[str | None, typer.Option("--token", envvar="SL_ADMIN_TOKEN")] = None,
+) -> None:
+    """Create a local account through the authenticated Admin API."""
+    payload: dict[str, Any] = {
+        "username": username,
+        "password": _resolve_password(password),
+        "roles": _split_cli_items(roles) if roles is not None else ["analyst"],
+        "org_scopes": _split_cli_items(org_scopes),
+    }
+    if tenant_id is not None:
+        payload["tenant_id"] = tenant_id
+    if confirm_new_tenant:
+        payload["confirm_new_tenant"] = True
+    if reason is not None:
+        payload["reason"] = reason
+    result = _user_api_request(server_url, token, "POST", "/api/v1/admin/users", json=payload)
+    typer.echo(json.dumps(result, indent=2))
+
+
+@user_app.command("update")
+def user_update(
+    user_id: Annotated[str, typer.Argument()],
+    version: Annotated[int, typer.Option("--version", min=1)],
+    roles: Annotated[list[str] | None, typer.Option("--roles")] = None,
+    org_scopes: Annotated[list[str] | None, typer.Option("--org-scopes")] = None,
+    tenant_id: Annotated[str | None, typer.Option("--tenant-id")] = None,
+    confirm_new_tenant: Annotated[bool, typer.Option("--confirm-new-tenant")] = False,
+    active: Annotated[bool | None, typer.Option("--active/--inactive")] = None,
+    reason: Annotated[str | None, typer.Option("--reason")] = None,
+    server_url: Annotated[str, typer.Option("--server-url", envvar="SL_SERVER_URL")] = "",
+    token: Annotated[str | None, typer.Option("--token", envvar="SL_ADMIN_TOKEN")] = None,
+) -> None:
+    """Update account roles, scopes, tenant, or active status via Admin API."""
+    payload: dict[str, Any] = {"version": version}
+    for key, values in (("roles", roles), ("org_scopes", org_scopes)):
+        if values is not None:
+            payload[key] = _split_cli_items(values)
+    if tenant_id is not None:
+        payload["tenant_id"] = tenant_id
+    if confirm_new_tenant:
+        payload["confirm_new_tenant"] = True
+    if active is not None:
+        payload["is_active"] = active
+    if reason is not None:
+        payload["reason"] = reason
+    result = _user_api_request(
+        server_url, token, "PATCH", f"/api/v1/admin/users/{user_id}", json=payload
+    )
+    typer.echo(json.dumps(result, indent=2))
+
+
+@user_app.command("disable")
+def user_disable(
+    user_id: Annotated[str, typer.Argument()],
+    version: Annotated[int, typer.Option("--version", min=1)],
+    reason: Annotated[str | None, typer.Option("--reason")] = None,
+    server_url: Annotated[str, typer.Option("--server-url", envvar="SL_SERVER_URL")] = "",
+    token: Annotated[str | None, typer.Option("--token", envvar="SL_ADMIN_TOKEN")] = None,
+) -> None:
+    """Disable a local account through the Admin API."""
+    result = _user_api_request(
+        server_url, token, "PATCH", f"/api/v1/admin/users/{user_id}",
+        json={"version": version, "is_active": False, "reason": _resolve_reason(reason)},
+    )
+    typer.echo(json.dumps(result, indent=2))
+
+
+@user_app.command("enable")
+def user_enable(
+    user_id: Annotated[str, typer.Argument()],
+    version: Annotated[int, typer.Option("--version", min=1)],
+    server_url: Annotated[str, typer.Option("--server-url", envvar="SL_SERVER_URL")] = "",
+    token: Annotated[str | None, typer.Option("--token", envvar="SL_ADMIN_TOKEN")] = None,
+) -> None:
+    """Enable a local account through the Admin API."""
+    result = _user_api_request(
+        server_url, token, "PATCH", f"/api/v1/admin/users/{user_id}",
+        json={"version": version, "is_active": True},
+    )
+    typer.echo(json.dumps(result, indent=2))
+
+
+@user_app.command("reset-password")
+@user_app.command("set-password")
+def user_reset_password(
+    user_id: Annotated[str, typer.Argument()],
+    version: Annotated[int, typer.Option("--version", min=1)],
+    password: Annotated[str | None, typer.Option("--password", envvar="SL_USER_PASSWORD")] = None,
+    reason: Annotated[str | None, typer.Option("--reason")] = None,
+    server_url: Annotated[str, typer.Option("--server-url", envvar="SL_SERVER_URL")] = "",
+    token: Annotated[str | None, typer.Option("--token", envvar="SL_ADMIN_TOKEN")] = None,
+) -> None:
+    """Reset a user's password and force a change at next sign-in."""
+    result = _user_api_request(
+        server_url, token, "POST", f"/api/v1/admin/users/{user_id}/reset-password",
+        json={"version": version, "password": _resolve_password(password), "reason": _resolve_reason(reason)},
+    )
+    typer.echo(json.dumps(result, indent=2))
+
+
+@user_app.command("revoke-sessions")
+def user_revoke_sessions(
+    user_id: Annotated[str, typer.Argument()],
+    version: Annotated[int, typer.Option("--version", min=1)],
+    reason: Annotated[str | None, typer.Option("--reason")] = None,
+    server_url: Annotated[str, typer.Option("--server-url", envvar="SL_SERVER_URL")] = "",
+    token: Annotated[str | None, typer.Option("--token", envvar="SL_ADMIN_TOKEN")] = None,
+) -> None:
+    """Revoke a user's local sessions through the Admin API."""
+    result = _user_api_request(
+        server_url, token, "POST", f"/api/v1/admin/users/{user_id}/revoke-sessions",
+        json={"version": version, "reason": _resolve_reason(reason)},
+    )
+    typer.echo(json.dumps(result, indent=2))
+
+
+@user_app.command("audit")
+def user_audit(
+    user_id: Annotated[str, typer.Argument()],
+    limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 25,
+    offset: Annotated[int, typer.Option("--offset", min=0)] = 0,
+    server_url: Annotated[str, typer.Option("--server-url", envvar="SL_SERVER_URL")] = "",
+    token: Annotated[str | None, typer.Option("--token", envvar="SL_ADMIN_TOKEN")] = None,
+) -> None:
+    """List a user's administration audit events through the Admin API."""
+    result = _user_api_request(
+        server_url, token, "GET", f"/api/v1/admin/users/{user_id}/audit-events",
+        params={"limit": limit, "offset": offset},
+    )
+    typer.echo(json.dumps(result, indent=2))
 
 
 @app.command()
