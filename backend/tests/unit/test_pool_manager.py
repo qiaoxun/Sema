@@ -730,6 +730,7 @@ async def test_query_executor_and_enum_lookup_always_release_adapter_on_timeout_
                     domain="sales",
                     version_id="v1",
                     compiled_ir=ir.to_dict(),
+                    tenant_id="t1",
                 )
             }
 

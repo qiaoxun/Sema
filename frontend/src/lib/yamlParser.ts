@@ -55,6 +55,7 @@ export interface ParsedEntity {
   measures: ParsedMeasure[];
   relationships: ParsedRelationship[];
   metricCount: number;
+  sourceFile?: string;
 }
 
 export interface ParsedMetric {
@@ -69,6 +70,7 @@ export interface ParsedMetric {
   nonAdditive: boolean;
   unit: string | null;
   description: string | null;
+  sourceFile?: string;
 }
 
 export interface ParsedGlossaryEntry {
@@ -76,6 +78,7 @@ export interface ParsedGlossaryEntry {
   synonyms: string[];
   mappedMetrics: string[];
   definition: string | null;
+  sourceFile?: string;
 }
 
 export interface ParsedVerifiedQuery {
@@ -174,6 +177,7 @@ function mergeSectionArray(
   part: Record<string, unknown>,
   section: string,
   filePath: string,
+  sourceMap?: Map<unknown, string>,
 ): void {
   const items = part[section];
   if (items === undefined || items === null) {
@@ -181,6 +185,13 @@ function mergeSectionArray(
   }
   if (!Array.isArray(items)) {
     throw new Error(`${filePath}: Section '${section}' must be a list.`);
+  }
+  if (sourceMap) {
+    for (const item of items) {
+      if (isRecord(item)) {
+        sourceMap.set(item, filePath);
+      }
+    }
   }
   const existing = target[section];
   if (existing === undefined || existing === null) {
@@ -193,7 +204,12 @@ function mergeSectionArray(
   existing.push(...items);
 }
 
-function mergeYamlBundleFiles(files: Record<string, string>): Record<string, unknown> {
+interface MergedBundleResult {
+  merged: Record<string, unknown>;
+  sourceMap: Map<unknown, string>;
+}
+
+function mergeYamlBundleFiles(files: Record<string, string>): MergedBundleResult {
   const normalized: Record<string, string> = {};
   for (const [rawPath, content] of Object.entries(files)) {
     const cleanPath = normalizeBundlePath(rawPath);
@@ -202,14 +218,23 @@ function mergeYamlBundleFiles(files: Record<string, string>): Record<string, unk
     }
   }
 
+  const sourceMap = new Map<unknown, string>();
   const keys = Object.keys(normalized);
   if (keys.length === 0) {
-    return {};
+    return { merged: {}, sourceMap };
   }
 
   if (keys.length === 1 && !('domain.yaml' in normalized)) {
     const onlyKey = keys[0];
-    return parseSingleYamlMapping(onlyKey, normalized[onlyKey]);
+    const parsed = parseSingleYamlMapping(onlyKey, normalized[onlyKey]);
+    for (const sec of ['entities', 'metrics', 'glossary', 'verified_queries']) {
+      if (Array.isArray(parsed[sec])) {
+        for (const item of parsed[sec] as unknown[]) {
+          if (isRecord(item)) sourceMap.set(item, onlyKey);
+        }
+      }
+    }
+    return { merged: parsed, sourceMap };
   }
 
   if (!('domain.yaml' in normalized)) {
@@ -219,6 +244,13 @@ function mergeYamlBundleFiles(files: Record<string, string>): Record<string, unk
   const merged: Record<string, unknown> = {
     ...parseSingleYamlMapping('domain.yaml', normalized['domain.yaml']),
   };
+  for (const sec of ['entities', 'metrics', 'glossary', 'verified_queries']) {
+    if (Array.isArray(merged[sec])) {
+      for (const item of merged[sec] as unknown[]) {
+        if (isRecord(item)) sourceMap.set(item, 'domain.yaml');
+      }
+    }
+  }
 
   const mergeDirs: Array<[string, string]> = [
     ['entities', 'entities'],
@@ -238,7 +270,7 @@ function mergeYamlBundleFiles(files: Record<string, string>): Record<string, unk
 
     for (const partPath of partPaths) {
       const partData = parseSingleYamlMapping(partPath, normalized[partPath]);
-      mergeSectionArray(merged, partData, section, partPath);
+      mergeSectionArray(merged, partData, section, partPath, sourceMap);
     }
   }
 
@@ -250,16 +282,19 @@ function mergeYamlBundleFiles(files: Record<string, string>): Record<string, unk
   for (const [fileName, section] of mergeFiles) {
     if (!(fileName in normalized)) continue;
     const partData = parseSingleYamlMapping(fileName, normalized[fileName]);
-    mergeSectionArray(merged, partData, section, fileName);
+    mergeSectionArray(merged, partData, section, fileName, sourceMap);
   }
 
-  return merged;
+  return { merged, sourceMap };
 }
 
 export function parseDomainBundleYaml(files: Record<string, string>): ParsedDomainPreview {
   let merged: Record<string, unknown>;
+  let sourceMap: Map<unknown, string>;
   try {
-    merged = mergeYamlBundleFiles(files);
+    const result = mergeYamlBundleFiles(files);
+    merged = result.merged;
+    sourceMap = result.sourceMap;
   } catch (err) {
     return {
       ...EMPTY_PREVIEW,
@@ -285,6 +320,7 @@ export function parseDomainBundleYaml(files: Record<string, string>): ParsedDoma
         nonAdditive: Boolean(rawMetric.non_additive),
         unit: asString(rawMetric.unit),
         description: asString(rawMetric.description),
+        sourceFile: sourceMap.get(rawMetric),
       });
     }
   }
@@ -393,6 +429,7 @@ export function parseDomainBundleYaml(files: Record<string, string>): ParsedDoma
         measures,
         relationships,
         metricCount: metricCountByEntity.get(entityName) ?? 0,
+        sourceFile: sourceMap.get(rawEntity),
       });
     }
   }
@@ -408,6 +445,7 @@ export function parseDomainBundleYaml(files: Record<string, string>): ParsedDoma
         synonyms: asStringArray(rawEntry.synonyms),
         mappedMetrics: asStringArray(rawEntry.mapped_metrics),
         definition: asString(rawEntry.definition),
+        sourceFile: sourceMap.get(rawEntry),
       });
     }
   }
@@ -554,8 +592,9 @@ export function scaffoldEntityYaml({
   for (const { col, semanticType } of typedCols) {
     const isPk = col.name === primaryKey || col.is_pk;
     const isPart = Boolean(partitionCol && col.name === partitionCol);
+    const isForeignId = /^id$|_id$/i.test(col.name);
 
-    if (isNumericType(semanticType) && !isPk && !isPart) {
+    if (isNumericType(semanticType) && !isPk && !isPart && !isForeignId) {
       const measObj: Record<string, unknown> = {
         name: col.name,
         column: col.name,
@@ -761,4 +800,676 @@ export function createDomainDraftYaml(
     lineWidth: 120,
     sortKeys: false,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Visual Modeling Bundle Mutation & Scaffold Preview Helpers
+// ---------------------------------------------------------------------------
+
+export type RelationshipCardinality =
+  | 'one_to_one'
+  | 'many_to_one'
+  | 'one_to_many'
+  | 'many_to_many';
+
+export type JoinType = 'left' | 'inner';
+
+export interface DomainMetadataPatch {
+  displayName?: string | null;
+  datasource?: string;
+  timezone?: string;
+}
+
+export interface DimensionInput {
+  name: string;
+  column: string;
+  type: FieldDataType | string;
+  description?: string | null;
+  hidden?: boolean;
+  allowLiveLookup?: boolean;
+  sensitivity?: string | null;
+}
+
+export interface MeasureInput {
+  name: string;
+  column: string;
+  type: 'integer' | 'decimal' | string;
+  description?: string | null;
+}
+
+export interface EntityPatchInput {
+  displayName?: string | null;
+  description?: string | null;
+  physicalTable?: string | null;
+  virtualView?: string | null;
+  primaryKey: string;
+  defaultTimeDimension?: string | null;
+  dimensions: DimensionInput[];
+  measures: MeasureInput[];
+}
+
+export interface RelationshipInput {
+  name: string;
+  targetEntity: string;
+  cardinality: RelationshipCardinality | string;
+  joinOn: string;
+  joinType: JoinType | string;
+  isDefault?: boolean;
+  description?: string | null;
+}
+
+export interface MetricInput {
+  name: string;
+  displayName?: string | null;
+  type: 'atomic' | 'derived' | 'composite';
+  entity?: string | null;
+  expression?: string | null;
+  baseMetric?: string | null;
+  baseExpression?: string | null;
+  filters?: string[];
+  nonAdditive?: boolean;
+  unit?: string | null;
+  description?: string | null;
+}
+
+export interface GlossaryInput {
+  term: string;
+  synonyms: string[];
+  mappedMetrics: string[];
+  definition?: string | null;
+}
+
+export interface ScaffoldPreviewSummary {
+  entityName: string;
+  physicalTable: string;
+  primaryKey: string;
+  defaultTimeDimension: string | null;
+  partitionColumn: string | null;
+  dimensions: Array<{ name: string; type: FieldDataType; isPk: boolean; isPartition: boolean }>;
+  measures: Array<{ name: string; type: FieldDataType }>;
+  starterMetrics: Array<{ name: string; expression: string }>;
+}
+
+export function buildScaffoldPreviewSummary(
+  snapshot: StoredTableSnapshot,
+  entityName: string,
+): ScaffoldPreviewSummary {
+  const cols = snapshot.columns_json;
+  const pkCol = cols.find((c) => c.is_pk) ?? cols[0];
+  const primaryKey = pkCol ? pkCol.name : 'id';
+  const partitionColumn = extractPartitionColumn(snapshot);
+
+  const typedCols = cols.map((col) => ({
+    col,
+    semanticType: mapSqlTypeToSemanticType(col.type),
+  }));
+  const partitionColEntry = partitionColumn
+    ? typedCols.find((item) => item.col.name === partitionColumn)
+    : undefined;
+  const firstTimeEntry = typedCols.find((item) => isTimeType(item.semanticType));
+
+  const defaultTimeDimension =
+    partitionColEntry && isTimeType(partitionColEntry.semanticType)
+      ? partitionColEntry.col.name
+      : firstTimeEntry
+        ? firstTimeEntry.col.name
+        : partitionColEntry
+          ? partitionColEntry.col.name
+          : null;
+
+  const dimensions: ScaffoldPreviewSummary['dimensions'] = [];
+  const measures: ScaffoldPreviewSummary['measures'] = [];
+
+  for (const { col, semanticType } of typedCols) {
+    const isPk = col.name === primaryKey || col.is_pk;
+    const isPartition = Boolean(partitionColumn && col.name === partitionColumn);
+    const isForeignId = /^id$|_id$/i.test(col.name);
+    if (isNumericType(semanticType) && !isPk && !isPartition && !isForeignId) {
+      measures.push({ name: col.name, type: semanticType });
+    } else {
+      dimensions.push({ name: col.name, type: semanticType, isPk, isPartition });
+    }
+  }
+
+  if (dimensions.length === 0 && primaryKey) {
+    dimensions.push({ name: primaryKey, type: 'string', isPk: true, isPartition: false });
+  }
+
+  const starterMetrics: ScaffoldPreviewSummary['starterMetrics'] = [
+    { name: `${entityName}_count`, expression: `COUNT(${primaryKey})` },
+  ];
+  if (measures.length > 0) {
+    starterMetrics.push({
+      name: `total_${measures[0].name}`,
+      expression: `SUM(${measures[0].name})`,
+    });
+  }
+
+  const physicalTable = snapshot.schema_name
+    ? `${snapshot.schema_name}.${snapshot.table_name}`
+    : snapshot.table_name;
+
+  return {
+    entityName,
+    physicalTable,
+    primaryKey,
+    defaultTimeDimension,
+    partitionColumn,
+    dimensions,
+    measures,
+    starterMetrics,
+  };
+}
+
+function dumpYaml(data: Record<string, unknown>): string {
+  return yaml.dump(data, {
+    noRefs: true,
+    lineWidth: 120,
+    sortKeys: false,
+  });
+}
+
+function getOrderedBundlePaths(files: Record<string, string>, preferPrefix?: string): string[] {
+  const cleanPaths = Object.keys(files)
+    .map((p) => normalizeBundlePath(p))
+    .filter(Boolean);
+
+  return cleanPaths.sort((a, b) => {
+    if (preferPrefix) {
+      const aMatch = a.startsWith(preferPrefix) ? 0 : 1;
+      const bMatch = b.startsWith(preferPrefix) ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+    }
+    if (a === 'domain.yaml') return -1;
+    if (b === 'domain.yaml') return 1;
+    return a.localeCompare(b);
+  });
+}
+
+function findPrimaryDomainPath(files: Record<string, string>): string {
+  if ('domain.yaml' in files) return 'domain.yaml';
+  const keys = Object.keys(files);
+  return keys[0] ?? 'domain.yaml';
+}
+
+function mutateSectionItem(
+  files: Record<string, string>,
+  section: 'entities' | 'metrics' | 'glossary',
+  matchKey: 'name' | 'term',
+  targetValue: string | null,
+  mutator: (existing: Record<string, unknown> | null) => Record<string, unknown> | null,
+  defaultTargetFile?: string,
+): Record<string, string> {
+  const nextFiles = { ...files };
+  const prefix = section === 'entities' ? 'entities/' : section === 'metrics' ? 'metrics/' : undefined;
+  const searchOrder = getOrderedBundlePaths(nextFiles, prefix);
+
+  if (targetValue !== null) {
+    for (const filePath of searchOrder) {
+      const rawContent = nextFiles[filePath];
+      if (!rawContent) continue;
+      let doc: Record<string, unknown>;
+      try {
+        doc = parseSingleYamlMapping(filePath, rawContent);
+      } catch {
+        continue;
+      }
+      const list = doc[section];
+      if (!Array.isArray(list)) continue;
+      const idx = list.findIndex(
+        (item) => isRecord(item) && asString(item[matchKey]) === targetValue,
+      );
+      if (idx === -1) continue;
+
+      const updated = mutator(list[idx] as Record<string, unknown>);
+      const nextList = [...list];
+      if (updated === null) {
+        nextList.splice(idx, 1);
+      } else {
+        nextList[idx] = updated;
+      }
+      doc[section] = nextList;
+      nextFiles[filePath] = dumpYaml(doc);
+      return nextFiles;
+    }
+  }
+
+  // Not found or creating a new item -> append in defaultTargetFile (or primary domain.yaml)
+  const created = mutator(null);
+  if (created === null) {
+    return nextFiles;
+  }
+
+  const targetPath =
+    defaultTargetFile && defaultTargetFile in nextFiles
+      ? defaultTargetFile
+      : findPrimaryDomainPath(nextFiles);
+  let doc: Record<string, unknown> = {};
+  if (nextFiles[targetPath]?.trim()) {
+    doc = parseSingleYamlMapping(targetPath, nextFiles[targetPath]);
+  } else if (targetPath === 'domain.yaml') {
+    doc = { version: '1.0', domain: 'new_domain', datasource: '', timezone: 'UTC' };
+  }
+  const list = Array.isArray(doc[section]) ? [...(doc[section] as unknown[])] : [];
+  list.push(created);
+  doc[section] = list;
+  nextFiles[targetPath] = dumpYaml(doc);
+  return nextFiles;
+}
+
+export function updateDomainMetadataInBundle(
+  files: Record<string, string>,
+  patch: DomainMetadataPatch,
+): Record<string, string> {
+  const targetPath = findPrimaryDomainPath(files);
+  const existing = files[targetPath]?.trim()
+    ? parseSingleYamlMapping(targetPath, files[targetPath])
+    : { version: '1.0' };
+  const nextDoc: Record<string, unknown> = { ...existing };
+  if (patch.displayName !== undefined) {
+    const clean = patch.displayName?.trim();
+    if (clean) {
+      nextDoc.display_name = clean;
+    } else {
+      delete nextDoc.display_name;
+    }
+  }
+  if (patch.datasource !== undefined) {
+    nextDoc.datasource = patch.datasource.trim();
+  }
+  if (patch.timezone !== undefined) {
+    nextDoc.timezone = patch.timezone.trim() || 'UTC';
+  }
+  return {
+    ...files,
+    [targetPath]: dumpYaml(nextDoc),
+  };
+}
+
+function buildYamlDimension(
+  dim: DimensionInput,
+  existingDim?: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = existingDim ? { ...existingDim } : {};
+  out.name = dim.name.trim();
+  out.column = dim.column.trim() || dim.name.trim();
+  out.type = dim.type || 'string';
+  if (dim.description?.trim()) {
+    out.description = dim.description.trim();
+  } else {
+    delete out.description;
+  }
+  if (dim.hidden) {
+    out.hidden = true;
+  } else {
+    delete out.hidden;
+  }
+  if (dim.allowLiveLookup) {
+    out.allow_live_lookup = true;
+  } else {
+    delete out.allow_live_lookup;
+  }
+  if (dim.sensitivity?.trim()) {
+    out.sensitivity = dim.sensitivity.trim();
+  } else {
+    delete out.sensitivity;
+  }
+  return out;
+}
+
+function buildYamlMeasure(
+  meas: MeasureInput,
+  existingMeas?: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = existingMeas ? { ...existingMeas } : {};
+  out.name = meas.name.trim();
+  out.column = meas.column.trim() || meas.name.trim();
+  out.type = meas.type === 'integer' ? 'integer' : 'decimal';
+  if (meas.description?.trim()) {
+    out.description = meas.description.trim();
+  } else {
+    delete out.description;
+  }
+  return out;
+}
+
+export function upsertEntityInBundle(
+  files: Record<string, string>,
+  entityName: string,
+  patch: EntityPatchInput,
+): Record<string, string> {
+  return mutateSectionItem(files, 'entities', 'name', entityName, (existing) => {
+    const base: Record<string, unknown> = existing ? { ...existing } : { name: entityName };
+    if (patch.displayName?.trim()) {
+      base.display_name = patch.displayName.trim();
+    } else {
+      delete base.display_name;
+    }
+    if (patch.description?.trim()) {
+      base.description = patch.description.trim();
+    } else {
+      delete base.description;
+    }
+
+    const existingPs = isRecord(base.physical_source) ? { ...base.physical_source } : {};
+    if (patch.physicalTable?.trim()) {
+      existingPs.table = patch.physicalTable.trim();
+      delete existingPs.virtual_view;
+      base.physical_source = existingPs;
+    } else if (patch.virtualView?.trim()) {
+      existingPs.virtual_view = patch.virtualView.trim();
+      delete existingPs.table;
+      base.physical_source = existingPs;
+    }
+
+    base.primary_key = patch.primaryKey.trim();
+    if (patch.defaultTimeDimension?.trim()) {
+      base.default_time_dimension = patch.defaultTimeDimension.trim();
+    } else {
+      delete base.default_time_dimension;
+    }
+
+    const existingDims = Array.isArray(base.dimensions) ? base.dimensions : [];
+    const existingDimByName = new Map<string, Record<string, unknown>>();
+    for (const d of existingDims) {
+      if (isRecord(d) && asString(d.name)) {
+        existingDimByName.set(asString(d.name)!, d);
+      }
+    }
+    base.dimensions = patch.dimensions
+      .filter((d) => d.name.trim())
+      .map((d) => buildYamlDimension(d, existingDimByName.get(d.name.trim())));
+
+    const existingMeas = Array.isArray(base.measures) ? base.measures : [];
+    const existingMeasByName = new Map<string, Record<string, unknown>>();
+    for (const m of existingMeas) {
+      if (isRecord(m) && asString(m.name)) {
+        existingMeasByName.set(asString(m.name)!, m);
+      }
+    }
+    const nextMeasures = patch.measures
+      .filter((m) => m.name.trim())
+      .map((m) => buildYamlMeasure(m, existingMeasByName.get(m.name.trim())));
+    if (nextMeasures.length > 0) {
+      base.measures = nextMeasures;
+    } else {
+      delete base.measures;
+    }
+
+    return base;
+  });
+}
+
+export function removeEntityFromBundle(
+  files: Record<string, string>,
+  entityName: string,
+): Record<string, string> {
+  // 1. Remove the entity itself
+  const nextFiles = mutateSectionItem(files, 'entities', 'name', entityName, () => null);
+
+  // 2. Also remove dangling relationships on other entities pointing to entityName
+  for (const filePath of Object.keys(nextFiles)) {
+    const content = nextFiles[filePath];
+    if (!content?.trim()) continue;
+    let doc: Record<string, unknown>;
+    try {
+      doc = parseSingleYamlMapping(filePath, content);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(doc.entities)) continue;
+    let changed = false;
+    const updatedEntities = doc.entities.map((rawEnt) => {
+      if (!isRecord(rawEnt) || !Array.isArray(rawEnt.relationships)) return rawEnt;
+      const filteredRels = rawEnt.relationships.filter(
+        (rel) => !(isRecord(rel) && asString(rel.target_entity) === entityName),
+      );
+      if (filteredRels.length !== rawEnt.relationships.length) {
+        changed = true;
+        const copy = { ...rawEnt };
+        if (filteredRels.length > 0) {
+          copy.relationships = filteredRels;
+        } else {
+          delete copy.relationships;
+        }
+        return copy;
+      }
+      return rawEnt;
+    });
+    if (changed) {
+      doc.entities = updatedEntities;
+      nextFiles[filePath] = dumpYaml(doc);
+    }
+  }
+  return nextFiles;
+}
+
+function buildYamlRelationship(
+  input: RelationshipInput,
+  existingRel?: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = existingRel ? { ...existingRel } : {};
+  out.name = input.name.trim();
+  out.target_entity = input.targetEntity.trim();
+  out.cardinality = input.cardinality || 'many_to_one';
+  out.join_on = input.joinOn.trim();
+  out.join_type = input.joinType || 'left';
+  if (input.isDefault) {
+    out.is_default = true;
+  } else {
+    delete out.is_default;
+  }
+  if (input.description?.trim()) {
+    out.description = input.description.trim();
+  } else {
+    delete out.description;
+  }
+  return out;
+}
+
+export function upsertRelationshipInBundle(
+  files: Record<string, string>,
+  sourceEntityName: string,
+  originalMatch: { name: string; targetEntity: string } | null,
+  input: RelationshipInput,
+): Record<string, string> {
+  return mutateSectionItem(files, 'entities', 'name', sourceEntityName, (existingEntity) => {
+    if (!existingEntity) return null;
+    const copy = { ...existingEntity };
+    const existingRels = Array.isArray(copy.relationships)
+      ? [...(copy.relationships as unknown[])]
+      : [];
+
+    const matchIdx = originalMatch
+      ? existingRels.findIndex(
+          (r) =>
+            isRecord(r) &&
+            asString(r.name) === originalMatch.name &&
+            asString(r.target_entity) === originalMatch.targetEntity,
+        )
+      : -1;
+
+    if (matchIdx >= 0) {
+      const prev = existingRels[matchIdx] as Record<string, unknown>;
+      existingRels[matchIdx] = buildYamlRelationship(input, prev);
+    } else {
+      existingRels.push(buildYamlRelationship(input));
+    }
+    copy.relationships = existingRels;
+    return copy;
+  });
+}
+
+export function removeRelationshipFromBundle(
+  files: Record<string, string>,
+  sourceEntityName: string,
+  relName: string,
+  targetEntity: string,
+): Record<string, string> {
+  return mutateSectionItem(files, 'entities', 'name', sourceEntityName, (existingEntity) => {
+    if (!existingEntity) return null;
+    const copy = { ...existingEntity };
+    const existingRels = Array.isArray(copy.relationships) ? copy.relationships : [];
+    const nextRels = existingRels.filter(
+      (r) =>
+        !(
+          isRecord(r) &&
+          asString(r.name) === relName &&
+          asString(r.target_entity) === targetEntity
+        ),
+    );
+    if (nextRels.length > 0) {
+      copy.relationships = nextRels;
+    } else {
+      delete copy.relationships;
+    }
+    return copy;
+  });
+}
+
+export function parseJoinExpression(
+  joinOn: string,
+  sourceEntity: string,
+  targetEntity: string,
+): { sourceColumn: string; targetColumn: string } | null {
+  const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(
+    joinOn,
+  );
+  if (!match) return null;
+  const [, leftEnt, leftCol, rightEnt, rightCol] = match;
+  if (leftEnt === sourceEntity && rightEnt === targetEntity) {
+    return { sourceColumn: leftCol, targetColumn: rightCol };
+  }
+  if (leftEnt === targetEntity && rightEnt === sourceEntity) {
+    return { sourceColumn: rightCol, targetColumn: leftCol };
+  }
+  return { sourceColumn: leftCol, targetColumn: rightCol };
+}
+
+export function suggestRelationshipName(
+  sourceEntity: ParsedEntity,
+  targetEntityName: string,
+): string {
+  const existingNames = new Set(sourceEntity.relationships.map((r) => r.name));
+  const singular =
+    targetEntityName.endsWith('s') && targetEntityName.length > 2
+      ? targetEntityName.slice(0, -1)
+      : targetEntityName;
+  if (!existingNames.has(singular)) return singular;
+  if (!existingNames.has(targetEntityName)) return targetEntityName;
+  let counter = 2;
+  while (existingNames.has(`${singular}_${counter}`)) {
+    counter += 1;
+  }
+  return `${singular}_${counter}`;
+}
+
+export function upsertMetricInBundle(
+  files: Record<string, string>,
+  originalName: string | null,
+  input: MetricInput,
+): Record<string, string> {
+  return mutateSectionItem(files, 'metrics', 'name', originalName, (existing) => {
+    const out: Record<string, unknown> = existing ? { ...existing } : {};
+    out.name = input.name.trim();
+    if (input.displayName?.trim()) {
+      out.display_name = input.displayName.trim();
+    } else {
+      delete out.display_name;
+    }
+    out.type = input.type;
+
+    // Enforce metric shape invariants matching backend yaml_schema.MetricDef
+    delete out.entity;
+    delete out.expression;
+    delete out.base_metric;
+    delete out.base_expression;
+    delete out.filters;
+
+    if (input.type === 'atomic') {
+      if (input.entity?.trim()) out.entity = input.entity.trim();
+      if (input.expression?.trim()) out.expression = input.expression.trim();
+    } else if (input.type === 'derived') {
+      if (input.baseMetric?.trim()) {
+        out.base_metric = input.baseMetric.trim();
+      } else {
+        if (input.entity?.trim()) out.entity = input.entity.trim();
+        if (input.baseExpression?.trim()) out.base_expression = input.baseExpression.trim();
+      }
+      const cleanFilters = (input.filters ?? []).map((f) => f.trim()).filter(Boolean);
+      if (cleanFilters.length > 0) {
+        out.filters = cleanFilters;
+      }
+    } else if (input.type === 'composite') {
+      if (input.expression?.trim()) out.expression = input.expression.trim();
+    }
+
+    if (input.nonAdditive) {
+      out.non_additive = true;
+    } else {
+      delete out.non_additive;
+    }
+    if (input.unit?.trim()) {
+      out.unit = input.unit.trim();
+    } else {
+      delete out.unit;
+    }
+    if (input.description?.trim()) {
+      out.description = input.description.trim();
+    } else {
+      delete out.description;
+    }
+    return out;
+  });
+}
+
+export function removeMetricFromBundle(
+  files: Record<string, string>,
+  metricName: string,
+): Record<string, string> {
+  return mutateSectionItem(files, 'metrics', 'name', metricName, () => null);
+}
+
+export function upsertGlossaryInBundle(
+  files: Record<string, string>,
+  originalTerm: string | null,
+  input: GlossaryInput,
+): Record<string, string> {
+  const defaultFile = 'glossary.yaml' in files ? 'glossary.yaml' : undefined;
+  return mutateSectionItem(
+    files,
+    'glossary',
+    'term',
+    originalTerm,
+    (existing) => {
+      const out: Record<string, unknown> = existing ? { ...existing } : {};
+      out.term = input.term.trim();
+      const synonyms = input.synonyms.map((s) => s.trim()).filter(Boolean);
+      if (synonyms.length > 0) {
+        out.synonyms = synonyms;
+      } else {
+        delete out.synonyms;
+      }
+      const mapped = input.mappedMetrics.map((m) => m.trim()).filter(Boolean);
+      if (mapped.length > 0) {
+        out.mapped_metrics = mapped;
+      } else {
+        delete out.mapped_metrics;
+      }
+      if (input.definition?.trim()) {
+        out.definition = input.definition.trim();
+      } else {
+        delete out.definition;
+      }
+      return out;
+    },
+    defaultFile,
+  );
+}
+
+export function removeGlossaryFromBundle(
+  files: Record<string, string>,
+  term: string,
+): Record<string, string> {
+  return mutateSectionItem(files, 'glossary', 'term', term, () => null);
 }

@@ -160,12 +160,19 @@ class AdminAuditStore:
                     outcome="success" if success else "failure",
                 )
 
+    def update_retention_days(self, retention_days: int) -> None:
+        if retention_days < 1:
+            raise ValueError("retention_days must be >= 1")
+        self._retention_days = retention_days
+
     async def query(
         self,
         *,
         caller_tenant_id: str,
         platform_admin: bool,
         target_user_id: UUID | None = None,
+        target_username: str | None = None,
+        action: str | None = None,
         tenant_id: str | None = None,
         limit: int = 25,
         offset: int = 0,
@@ -184,6 +191,12 @@ class AdminAuditStore:
         if target_user_id is not None:
             clauses.append("target_user_id = %s")
             params.append(target_user_id)
+        if target_username is not None:
+            clauses.append("target_username = %s")
+            params.append(target_username)
+        if action is not None:
+            clauses.append("action = %s")
+            params.append(action)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         async with self._db.pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(

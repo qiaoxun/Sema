@@ -16,9 +16,11 @@ import {
   type DatasourcePublic,
   type DialectName,
   type DomainSummary,
+  type EmbeddingTestResponse,
   type ModelVersionSummary,
   type PublishResult,
   type StoredTableSnapshot,
+  type SystemSettingsSnapshot,
   type ValidationResult,
 } from './api';
 
@@ -129,6 +131,23 @@ export interface RevokeManagedUserSessionsInput {
   reason: string;
 }
 
+export interface SystemSettingsUpdateInput {
+  version: number;
+  updates: Record<string, unknown>;
+  reset_keys: string[];
+  secret_updates: Record<string, string | null>;
+  reason: string;
+}
+
+export interface EmbeddingTestInput {
+  embed_base_url?: string;
+  embed_model?: string;
+  embed_dim?: number;
+  embed_timeout_ms?: number;
+  embed_api_key?: string;
+  clear_api_key?: boolean;
+}
+
 export const adminKeys = {
   all: ['admin'] as const,
   datasources: () => ['admin', 'datasources'] as const,
@@ -142,6 +161,9 @@ export const adminKeys = {
   user: (id: string) => ['admin', 'users', id] as const,
   userAudit: (id: string, limit = 25, offset = 0) => ['admin', 'users', id, 'audit', limit, offset] as const,
   tenants: () => ['admin', 'users', 'tenants'] as const,
+  systemSettings: () => ['admin', 'systemSettings'] as const,
+  systemSettingsAudit: (limit = 25, offset = 0) =>
+    ['admin', 'systemSettings', 'audit', limit, offset] as const,
 };
 
 // ---------------------------------------------------------------------------
@@ -497,6 +519,81 @@ export function useAuditLogsQuery(
   return useQuery({
     queryKey: adminKeys.audit(params),
     queryFn: () => queryAuditLogs(params),
+    ...options,
+  });
+}
+
+export function getSystemSettings(): Promise<SystemSettingsSnapshot> {
+  return apiFetch<SystemSettingsSnapshot>('/api/v1/admin/system-settings');
+}
+
+export function updateSystemSettings(
+  payload: SystemSettingsUpdateInput,
+): Promise<SystemSettingsSnapshot> {
+  return apiFetch<SystemSettingsSnapshot>('/api/v1/admin/system-settings', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testEmbeddingConnection(
+  payload: EmbeddingTestInput,
+): Promise<EmbeddingTestResponse> {
+  return apiFetch<EmbeddingTestResponse>('/api/v1/admin/system-settings/test-embedding', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function querySystemSettingsAudit(limit = 25, offset = 0): Promise<AdminAuditPage> {
+  return apiFetch<AdminAuditPage>(
+    `/api/v1/admin/system-settings/audit-events?limit=${limit}&offset=${offset}`,
+  );
+}
+
+export function useSystemSettingsQuery(
+  options?: Omit<UseQueryOptions<SystemSettingsSnapshot, Error>, 'queryKey' | 'queryFn'>,
+) {
+  return useQuery({
+    queryKey: adminKeys.systemSettings(),
+    queryFn: getSystemSettings,
+    ...options,
+  });
+}
+
+export function useUpdateSystemSettingsMutation(
+  options?: UseMutationOptions<SystemSettingsSnapshot, Error, SystemSettingsUpdateInput>,
+) {
+  const queryClient = useQueryClient();
+  const userOnSuccess = options?.onSuccess;
+  return useMutation({
+    ...options,
+    mutationFn: updateSystemSettings,
+    onSuccess: async (...args) => {
+      queryClient.setQueryData(adminKeys.systemSettings(), args[0]);
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'systemSettings', 'audit'] });
+      await userOnSuccess?.(...args);
+    },
+  });
+}
+
+export function useTestEmbeddingMutation(
+  options?: UseMutationOptions<EmbeddingTestResponse, Error, EmbeddingTestInput>,
+) {
+  return useMutation({
+    ...options,
+    mutationFn: testEmbeddingConnection,
+  });
+}
+
+export function useSystemSettingsAuditQuery(
+  limit = 25,
+  offset = 0,
+  options?: Omit<UseQueryOptions<AdminAuditPage, Error>, 'queryKey' | 'queryFn'>,
+) {
+  return useQuery({
+    queryKey: adminKeys.systemSettingsAudit(limit, offset),
+    queryFn: () => querySystemSettingsAudit(limit, offset),
     ...options,
   });
 }

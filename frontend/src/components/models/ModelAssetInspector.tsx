@@ -4,358 +4,467 @@ import {
   Calculator,
   CheckCircle,
   EyeOff,
+  FileCode2,
   GitFork,
   Key,
   Layers,
+  Save,
+  Settings2,
   ShieldAlert,
 } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import type { DatasourcePublic } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
-import type { ParsedDomainPreview, ParsedMetric } from '../../lib/yamlParser';
+import type {
+  DomainMetadataPatch,
+  EntityPatchInput,
+  GlossaryInput,
+  MetricInput,
+  ParsedDomainPreview,
+  RelationshipInput,
+} from '../../lib/yamlParser';
+import { EntityEditor } from './EntityEditor';
+import {
+  GlossaryEditorSection,
+  MetricsEditorSection,
+} from './MetricsGlossaryEditor';
+import type { SelectedRelationshipKey } from './ModelGraphView';
+import { RelationshipEditor } from './RelationshipEditor';
+
+export type InspectorTab = 'properties' | 'metrics' | 'glossary' | 'domain';
 
 interface ModelAssetInspectorProps {
   preview: ParsedDomainPreview;
+  datasources: DatasourcePublic[];
   selectedEntity: string | null;
-  onSelectEntity: (entityName: string) => void;
-}
-
-function metricTypeBadgeClass(type: string): string {
-  switch (type) {
-    case 'atomic':
-      return 'bg-[var(--sl-accent-soft)] text-[var(--sl-accent)] border-[var(--sl-accent)]/30';
-    case 'derived':
-      return 'bg-[var(--sl-amber-soft)] text-[var(--sl-amber)] border-[var(--sl-amber)]/30';
-    case 'composite':
-      return 'bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)] border-[var(--sl-emerald)]/30';
-    default:
-      return 'bg-[var(--sl-bg)] text-[var(--sl-ink-muted)] border-[var(--sl-border)]';
-  }
+  selectedRelationship: SelectedRelationshipKey | null;
+  activeTab: InspectorTab;
+  onTabChange: (tab: InspectorTab) => void;
+  onSelectEntity: (entityName: string | null) => void;
+  onSelectRelationship: (rel: SelectedRelationshipKey | null) => void;
+  onUpdateDomainMeta: (patch: DomainMetadataPatch) => void;
+  onUpdateEntity: (entityName: string, patch: EntityPatchInput) => void;
+  onRemoveEntity: (entityName: string) => void;
+  onSaveRelationship: (
+    sourceEntity: string,
+    originalMatch: { name: string; targetEntity: string } | null,
+    input: RelationshipInput,
+  ) => void;
+  onRemoveRelationship: (
+    sourceEntity: string,
+    relName: string,
+    targetEntity: string,
+  ) => void;
+  onSaveMetric: (originalName: string | null, input: MetricInput) => void;
+  onRemoveMetric: (metricName: string) => void;
+  onSaveGlossary: (originalTerm: string | null, input: GlossaryInput) => void;
+  onRemoveGlossary: (term: string) => void;
+  onOpenYamlDrawer: () => void;
 }
 
 export function ModelAssetInspector({
   preview,
+  datasources,
   selectedEntity,
+  selectedRelationship,
+  activeTab,
+  onTabChange,
   onSelectEntity,
+  onSelectRelationship,
+  onUpdateDomainMeta,
+  onUpdateEntity,
+  onRemoveEntity,
+  onSaveRelationship,
+  onRemoveRelationship,
+  onSaveMetric,
+  onRemoveMetric,
+  onSaveGlossary,
+  onRemoveGlossary,
+  onOpenYamlDrawer,
 }: ModelAssetInspectorProps) {
   const { t } = useI18n();
 
+  const [domainDisplayName, setDomainDisplayName] = useState(preview.displayName ?? '');
+  const [domainDatasource, setDomainDatasource] = useState(preview.datasource);
+  const [domainTimezone, setDomainTimezone] = useState(preview.timezone || 'UTC');
+
+  useEffect(() => {
+    setDomainDisplayName(preview.displayName ?? '');
+    setDomainDatasource(preview.datasource);
+    setDomainTimezone(preview.timezone || 'UTC');
+  }, [preview.displayName, preview.datasource, preview.timezone]);
+
   if (preview.parseError) {
     return (
-      <div className="p-4 text-xs font-mono text-[var(--sl-crimson)]">
-        {t('models.graphParseError')}: {preview.parseError}
+      <div
+        data-testid="model-asset-inspector"
+        className="p-4 text-xs font-mono text-[var(--sl-crimson)] space-y-3"
+      >
+        <div>
+          {t('models.graphParseError')}: {preview.parseError}
+        </div>
+        <button
+          type="button"
+          onClick={onOpenYamlDrawer}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-xs text-[var(--sl-ink)]"
+        >
+          <FileCode2 className="w-3.5 h-3.5" />
+          <span>{t('models.openYamlDrawer')}</span>
+        </button>
       </div>
     );
   }
 
-  const metricsByType = (['atomic', 'derived', 'composite'] as const).map((metricType) => ({
-    type: metricType,
-    items: preview.metrics.filter((m) => m.type === metricType),
-  }));
-  const otherMetrics: ParsedMetric[] = preview.metrics.filter(
-    (m) => m.type !== 'atomic' && m.type !== 'derived' && m.type !== 'composite',
-  );
+  const activeRelObj = selectedRelationship
+    ? preview.relationships.find(
+        (r) =>
+          r.sourceEntity === selectedRelationship.sourceEntity &&
+          r.targetEntity === selectedRelationship.targetEntity &&
+          r.name === selectedRelationship.name,
+      ) ?? null
+    : null;
+
+  const activeEntityObj = selectedEntity
+    ? preview.entities.find((e) => e.name === selectedEntity) ?? null
+    : null;
+
+  function handleSaveDomainMeta(e: FormEvent) {
+    e.preventDefault();
+    onUpdateDomainMeta({
+      displayName: domainDisplayName.trim() || null,
+      datasource: domainDatasource.trim(),
+      timezone: domainTimezone.trim() || 'UTC',
+    });
+  }
 
   return (
     <div
       data-testid="model-asset-inspector"
-      className="h-[460px] overflow-y-auto p-4 space-y-5"
+      className="flex flex-col h-[580px] overflow-hidden"
     >
-      {/* Entities Section */}
-      <section className="space-y-2.5">
-        <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-          <span className="inline-flex items-center gap-1.5">
-            <Boxes className="w-3.5 h-3.5 text-[var(--sl-accent)]" />
-            <span>
-              {t('models.inspectorEntities')} ({preview.entities.length})
-            </span>
+      {/* Inspector Mode Tabs */}
+      <div
+        role="tablist"
+        className="px-2.5 py-2 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] flex flex-wrap items-center gap-1"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'properties'}
+          data-testid="inspector-tab-properties"
+          onClick={() => onTabChange('properties')}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold transition-colors ${
+            activeTab === 'properties'
+              ? 'bg-[var(--sl-accent-soft)] text-[var(--sl-accent)]'
+              : 'text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'
+          }`}
+        >
+          <Boxes className="w-3.5 h-3.5" />
+          <span>{t('models.tabProperties')}</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'metrics'}
+          data-testid="inspector-tab-metrics"
+          onClick={() => onTabChange('metrics')}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold transition-colors ${
+            activeTab === 'metrics'
+              ? 'bg-[var(--sl-accent-soft)] text-[var(--sl-accent)]'
+              : 'text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'
+          }`}
+        >
+          <Calculator className="w-3.5 h-3.5" />
+          <span>
+            {t('models.inspectorMetrics')} ({preview.metrics.length})
           </span>
-        </div>
+        </button>
 
-        {preview.entities.length === 0 ? (
-          <div className="text-xs text-[var(--sl-ink-muted)]">
-            {t('models.inspectorNoEntities')}
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            {preview.entities.map((entity) => {
-              const isSelected = selectedEntity === entity.name;
-              return (
-                <div
-                  key={entity.name}
-                  data-testid={`inspector-entity-${entity.name}`}
-                  onClick={() => onSelectEntity(entity.name)}
-                  className={`rounded-lg border p-3 transition-colors cursor-pointer space-y-2 ${
-                    isSelected
-                      ? 'border-[var(--sl-accent)] bg-[var(--sl-accent-soft)]/35 ring-1 ring-[var(--sl-accent)]/30'
-                      : 'border-[var(--sl-border)] bg-[var(--sl-bg)] hover:border-[var(--sl-border-strong)]'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-mono text-xs font-bold text-[var(--sl-ink)]">
-                        {entity.name}
-                      </span>
-                      {entity.displayName && (
-                        <span className="text-xs text-[var(--sl-ink-muted)] truncate">
-                          {entity.displayName}
-                        </span>
-                      )}
-                    </div>
-                    {(entity.physicalTable || entity.virtualView) && (
-                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--sl-border)] bg-[var(--sl-surface)] text-[var(--sl-ink-muted)]">
-                        {entity.physicalTable ?? 'virtual_view'}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[var(--sl-ink-muted)]">
-                    <span className="inline-flex items-center gap-1">
-                      <Key className="w-3 h-3 text-[var(--sl-amber)]" />
-                      <span>
-                        {t('models.inspectorPrimaryKey')}: {entity.primaryKey || t('common.none')}
-                      </span>
-                    </span>
-                    {entity.defaultTimeDimension && (
-                      <span>
-                        · {t('models.inspectorDefaultTime')}: {entity.defaultTimeDimension}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Dimensions with hidden / pii_mask / partition badges */}
-                  <div className="space-y-1">
-                    <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-                      {t('models.inspectorDimensions')} ({entity.dimensions.length})
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {entity.dimensions.map((dim) => {
-                        const isPii = Boolean(dim.sensitivity);
-                        return (
-                          <div
-                            key={dim.name}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--sl-border)] bg-[var(--sl-surface)] text-[11px] font-mono"
-                          >
-                            <span className="text-[var(--sl-ink)]">{dim.name}</span>
-                            <span className="text-[10px] text-[var(--sl-ink-subtle)]">
-                              :{dim.type}
-                            </span>
-                            {dim.hidden && (
-                              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-[var(--sl-bg)] text-[var(--sl-ink-muted)] border border-[var(--sl-border-strong)] text-[9px]">
-                                <EyeOff className="w-2.5 h-2.5" />
-                                <span>{t('models.badgeHidden')}</span>
-                              </span>
-                            )}
-                            {isPii && (
-                              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)] border border-[var(--sl-crimson)]/30 text-[9px]">
-                                <ShieldAlert className="w-2.5 h-2.5" />
-                                <span>
-                                  {dim.sensitivity === 'pii_mask' || dim.sensitivity === 'pii'
-                                    ? t('models.badgePiiMask')
-                                    : dim.sensitivity}
-                                </span>
-                              </span>
-                            )}
-                            {dim.isPartition && (
-                              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-[var(--sl-amber-soft)] text-[var(--sl-amber)] border border-[var(--sl-amber)]/30 text-[9px]">
-                                <Layers className="w-2.5 h-2.5" />
-                                <span>{t('models.badgePartition')}</span>
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Measures */}
-                  {entity.measures.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-                        {t('models.inspectorMeasures')} ({entity.measures.length})
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {entity.measures.map((meas) => (
-                          <span
-                            key={meas.name}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--sl-emerald)]/30 bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)] text-[11px] font-mono"
-                          >
-                            <span>{meas.name}</span>
-                            <span className="text-[10px] opacity-80">:{meas.type}</span>
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Relationships */}
-                  {entity.relationships.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-                        {t('models.inspectorRelationships')} ({entity.relationships.length})
-                      </div>
-                      <div className="space-y-1">
-                        {entity.relationships.map((rel) => (
-                          <div
-                            key={`${rel.name}-${rel.targetEntity}`}
-                            className="flex items-center gap-1.5 text-[11px] font-mono text-[var(--sl-ink-muted)]"
-                          >
-                            <GitFork className="w-3 h-3 text-[var(--sl-accent)] shrink-0" />
-                            <span className="text-[var(--sl-ink)] font-semibold">{rel.name}</span>
-                            <span>→ {rel.targetEntity}</span>
-                            <span className="px-1 rounded border border-[var(--sl-border)] bg-[var(--sl-surface)] text-[10px]">
-                              {rel.cardinality}
-                            </span>
-                            {rel.joinOn && (
-                              <span className="text-[10px] text-[var(--sl-ink-subtle)] truncate">
-                                ({rel.joinOn})
-                              </span>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Metrics Section grouped by atomic / derived / composite */}
-      <section className="space-y-2.5 pt-2 border-t border-[var(--sl-border)]">
-        <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-          <span className="inline-flex items-center gap-1.5">
-            <Calculator className="w-3.5 h-3.5 text-[var(--sl-accent)]" />
-            <span>
-              {t('models.inspectorMetrics')} ({preview.metrics.length})
-            </span>
-          </span>
-        </div>
-
-        {preview.metrics.length === 0 ? (
-          <div className="text-xs text-[var(--sl-ink-muted)]">
-            {t('models.inspectorNoMetrics')}
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {[...metricsByType, ...(otherMetrics.length ? [{ type: 'other', items: otherMetrics }] : [])].map(
-              (group) =>
-                group.items.length > 0 && (
-                  <div key={group.type} className="space-y-1.5">
-                    <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-                      {group.type} ({group.items.length})
-                    </div>
-                    <div className="space-y-1.5">
-                      {group.items.map((metric) => (
-                        <div
-                          key={metric.name}
-                          data-testid={`inspector-metric-${metric.name}`}
-                          className="rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] px-3 py-2 space-y-1"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-mono text-xs font-bold text-[var(--sl-ink)]">
-                                {metric.name}
-                              </span>
-                              <span
-                                className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold ${metricTypeBadgeClass(metric.type)}`}
-                              >
-                                {metric.type}
-                              </span>
-                              {metric.nonAdditive && (
-                                <span className="px-1.5 py-0.5 rounded border border-[var(--sl-amber)]/30 bg-[var(--sl-amber-soft)] text-[var(--sl-amber)] text-[10px] font-mono">
-                                  {t('models.badgeNonAdditive')}
-                                </span>
-                              )}
-                            </div>
-                            {metric.entity && (
-                              <span className="font-mono text-[10px] text-[var(--sl-ink-subtle)]">
-                                {metric.entity}
-                              </span>
-                            )}
-                          </div>
-                          {(metric.expression || metric.baseMetric || metric.baseExpression) && (
-                            <div className="font-mono text-[11px] text-[var(--sl-ink-muted)] truncate">
-                              {metric.expression ??
-                                metric.baseExpression ??
-                                `base: ${metric.baseMetric}`}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ),
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* Glossary Section */}
-      <section className="space-y-2 pt-2 border-t border-[var(--sl-border)]">
-        <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-          <BookOpen className="w-3.5 h-3.5 text-[var(--sl-accent)]" />
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'glossary'}
+          data-testid="inspector-tab-glossary"
+          onClick={() => onTabChange('glossary')}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold transition-colors ${
+            activeTab === 'glossary'
+              ? 'bg-[var(--sl-accent-soft)] text-[var(--sl-accent)]'
+              : 'text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'
+          }`}
+        >
+          <BookOpen className="w-3.5 h-3.5" />
           <span>
             {t('models.inspectorGlossary')} ({preview.glossary.length})
           </span>
-        </div>
-        {preview.glossary.length === 0 ? (
-          <div className="text-xs text-[var(--sl-ink-muted)]">
-            {t('models.inspectorNoGlossary')}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'domain'}
+          data-testid="inspector-tab-domain"
+          onClick={() => onTabChange('domain')}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold transition-colors ${
+            activeTab === 'domain'
+              ? 'bg-[var(--sl-accent-soft)] text-[var(--sl-accent)]'
+              : 'text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'
+          }`}
+        >
+          <Settings2 className="w-3.5 h-3.5" />
+          <span>{t('models.tabDomainSettings')}</span>
+        </button>
+      </div>
+
+      {/* Scrollable Inspector Content */}
+      <div className="flex-1 overflow-y-auto p-3.5">
+        {activeTab === 'properties' && activeRelObj && (
+          <RelationshipEditor
+            relationship={activeRelObj}
+            sourceEntity={preview.entities.find((e) => e.name === activeRelObj.sourceEntity)}
+            targetEntity={preview.entities.find((e) => e.name === activeRelObj.targetEntity)}
+            onSave={onSaveRelationship}
+            onDelete={onRemoveRelationship}
+            onBackToEntity={(entityName) => {
+              onSelectRelationship(null);
+              onSelectEntity(entityName);
+            }}
+          />
+        )}
+
+        {activeTab === 'properties' && !activeRelObj && activeEntityObj && (
+          <EntityEditor
+            entity={activeEntityObj}
+            allEntities={preview.entities}
+            onSaveEntity={onUpdateEntity}
+            onRemoveEntity={onRemoveEntity}
+            onSelectRelationship={(rel) => onSelectRelationship(rel)}
+            onCreateRelationship={(src, input) => {
+              onSaveRelationship(src, null, input);
+              onSelectRelationship({
+                sourceEntity: src,
+                targetEntity: input.targetEntity,
+                name: input.name,
+              });
+            }}
+            onBackToOverview={() => onSelectEntity(null)}
+          />
+        )}
+
+        {activeTab === 'properties' && !activeRelObj && !activeEntityObj && (
+          <div className="space-y-3">
+            <div className="text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
+              {t('models.inspectorEntities')} ({preview.entities.length})
+            </div>
+
+            {preview.entities.length === 0 ? (
+              <div className="p-3 rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] text-xs text-[var(--sl-ink-muted)]">
+                {t('models.inspectorNoEntities')}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {preview.entities.map((entity) => (
+                  <button
+                    key={entity.name}
+                    type="button"
+                    data-testid={`inspector-entity-${entity.name}`}
+                    onClick={() => onSelectEntity(entity.name)}
+                    className="w-full text-left rounded-lg border border-[var(--sl-border)] bg-[var(--sl-bg)] hover:border-[var(--sl-accent)] p-3 transition-colors space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-xs font-bold text-[var(--sl-ink)]">
+                          {entity.name}
+                        </span>
+                        {entity.displayName && (
+                          <span className="text-xs text-[var(--sl-ink-muted)] truncate">
+                            {entity.displayName}
+                          </span>
+                        )}
+                      </div>
+                      {(entity.physicalTable || entity.virtualView) && (
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--sl-border)] bg-[var(--sl-surface)] text-[var(--sl-ink-muted)] truncate max-w-[140px]">
+                          {entity.physicalTable ?? 'virtual_view'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[var(--sl-ink-muted)]">
+                      <span className="inline-flex items-center gap-1">
+                        <Key className="w-3 h-3 text-[var(--sl-amber)]" />
+                        <span>{entity.primaryKey || t('common.none')}</span>
+                      </span>
+                      <span>
+                        · {entity.dimensions.length} {t('models.graphDimsLabel')}
+                      </span>
+                      <span>
+                        · {entity.measures.length} {t('models.inspectorMeasures')}
+                      </span>
+                      {entity.relationships.length > 0 && (
+                        <span className="inline-flex items-center gap-0.5 text-[var(--sl-accent)]">
+                          · <GitFork className="w-3 h-3" /> {entity.relationships.length}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Governance badges summary */}
+                    <div className="flex flex-wrap gap-1">
+                      {entity.dimensions.some((d) => d.hidden) && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[var(--sl-surface)] border border-[var(--sl-border)] text-[9px] font-mono text-[var(--sl-ink-muted)]">
+                          <EyeOff className="w-2.5 h-2.5" />
+                          <span>{t('models.badgeHidden')}</span>
+                        </span>
+                      )}
+                      {entity.dimensions.some((d) => d.sensitivity) && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[var(--sl-crimson-soft)] border border-[var(--sl-crimson)]/30 text-[9px] font-mono text-[var(--sl-crimson)]">
+                          <ShieldAlert className="w-2.5 h-2.5" />
+                          <span>{t('models.badgePiiMask')}</span>
+                        </span>
+                      )}
+                      {entity.dimensions.some((d) => d.isPartition) && (
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-[var(--sl-amber-soft)] border border-[var(--sl-amber)]/30 text-[9px] font-mono text-[var(--sl-amber)]">
+                          <Layers className="w-2.5 h-2.5" />
+                          <span>{t('models.badgePartition')}</span>
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        ) : (
-          <div className="space-y-1.5">
-            {preview.glossary.map((entry) => (
-              <div
-                key={entry.term}
-                className="rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] px-3 py-2 text-xs space-y-1"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-[var(--sl-ink)]">{entry.term}</span>
-                  {entry.synonyms.map((syn) => (
-                    <span
-                      key={syn}
-                      className="px-1.5 py-0.5 rounded bg-[var(--sl-surface)] border border-[var(--sl-border)] font-mono text-[10px] text-[var(--sl-ink-muted)]"
+        )}
+
+        {activeTab === 'metrics' && (
+          <MetricsEditorSection
+            metrics={preview.metrics}
+            entities={preview.entities}
+            onSaveMetric={onSaveMetric}
+            onRemoveMetric={onRemoveMetric}
+          />
+        )}
+
+        {activeTab === 'glossary' && (
+          <GlossaryEditorSection
+            glossary={preview.glossary}
+            metrics={preview.metrics}
+            onSaveGlossary={onSaveGlossary}
+            onRemoveGlossary={onRemoveGlossary}
+          />
+        )}
+
+        {activeTab === 'domain' && (
+          <div data-testid="inspector-domain-panel" className="space-y-5">
+            <form onSubmit={handleSaveDomainMeta} className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
+                  {t('models.domainMetaHeading')}
+                </span>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--sl-accent)] text-white dark:text-[#0C1014] text-xs font-semibold"
+                >
+                  <Save className="w-3 h-3" />
+                  <span>{t('common.save')}</span>
+                </button>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="domain-meta-display-name"
+                  className="block text-[10px] font-semibold uppercase text-[var(--sl-ink-muted)] mb-1"
+                >
+                  {t('models.displayNameLabel')}
+                </label>
+                <input
+                  id="domain-meta-display-name"
+                  type="text"
+                  value={domainDisplayName}
+                  onChange={(e) => setDomainDisplayName(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-xs"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="domain-meta-datasource"
+                  className="block text-[10px] font-semibold uppercase text-[var(--sl-ink-muted)] mb-1"
+                >
+                  {t('models.newDraftDatasourceLabel')}
+                </label>
+                <input
+                  id="domain-meta-datasource"
+                  type="text"
+                  list="domain-meta-ds-list"
+                  value={domainDatasource}
+                  onChange={(e) => setDomainDatasource(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-xs font-mono"
+                />
+                <datalist id="domain-meta-ds-list">
+                  {datasources.map((ds) => (
+                    <option key={ds.id} value={ds.name} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="domain-meta-timezone"
+                  className="block text-[10px] font-semibold uppercase text-[var(--sl-ink-muted)] mb-1"
+                >
+                  Timezone
+                </label>
+                <input
+                  id="domain-meta-timezone"
+                  type="text"
+                  value={domainTimezone}
+                  onChange={(e) => setDomainTimezone(e.target.value)}
+                  placeholder="UTC"
+                  className="w-full px-2.5 py-1.5 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-xs font-mono"
+                />
+              </div>
+            </form>
+
+            {/* Verified Queries Summary */}
+            <section className="space-y-2 pt-3 border-t border-[var(--sl-border)]">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
+                  <CheckCircle className="w-3.5 h-3.5 text-[var(--sl-accent)]" />
+                  <span>
+                    {t('models.inspectorVerifiedQueries')} ({preview.verifiedQueries.length})
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenYamlDrawer}
+                  className="inline-flex items-center gap-1 text-[11px] font-mono text-[var(--sl-accent)] hover:underline"
+                >
+                  <FileCode2 className="w-3 h-3" />
+                  <span>{t('models.editInYaml')}</span>
+                </button>
+              </div>
+
+              {preview.verifiedQueries.length === 0 ? (
+                <div className="text-xs text-[var(--sl-ink-muted)]">
+                  {t('models.inspectorNoQueries')}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {preview.verifiedQueries.map((vq) => (
+                    <div
+                      key={vq.id}
+                      className="rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] px-3 py-2 text-xs space-y-1"
                     >
-                      {syn}
-                    </span>
+                      <div className="font-mono text-[10px] text-[var(--sl-accent)]">{vq.id}</div>
+                      <div className="text-[var(--sl-ink)] font-medium">{vq.question}</div>
+                    </div>
                   ))}
                 </div>
-                {entry.definition && (
-                  <p className="text-[11px] text-[var(--sl-ink-muted)]">{entry.definition}</p>
-                )}
-              </div>
-            ))}
+              )}
+            </section>
           </div>
         )}
-      </section>
-
-      {/* Verified Queries Section */}
-      <section className="space-y-2 pt-2 border-t border-[var(--sl-border)]">
-        <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-          <CheckCircle className="w-3.5 h-3.5 text-[var(--sl-accent)]" />
-          <span>
-            {t('models.inspectorVerifiedQueries')} ({preview.verifiedQueries.length})
-          </span>
-        </div>
-        {preview.verifiedQueries.length === 0 ? (
-          <div className="text-xs text-[var(--sl-ink-muted)]">
-            {t('models.inspectorNoQueries')}
-          </div>
-        ) : (
-          <div className="space-y-1.5">
-            {preview.verifiedQueries.map((vq) => (
-              <div
-                key={vq.id}
-                className="rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] px-3 py-2 text-xs space-y-1"
-              >
-                <div className="font-mono text-[10px] text-[var(--sl-accent)]">{vq.id}</div>
-                <div className="text-[var(--sl-ink)] font-medium">{vq.question}</div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      </div>
     </div>
   );
 }

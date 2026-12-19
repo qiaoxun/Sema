@@ -1,4 +1,4 @@
-import { RefreshCw, Sparkles, Table2, X } from 'lucide-react';
+import { Calculator, ChevronDown, ChevronRight, Key, Layers, RefreshCw, Sparkles, Table2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import {
   useCrawlDatasourceMutation,
@@ -7,7 +7,10 @@ import {
 } from '../../lib/adminApi';
 import { ApiError, type StoredTableSnapshot } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
-import { scaffoldEntityYaml } from '../../lib/yamlParser';
+import {
+  buildScaffoldPreviewSummary,
+  scaffoldEntityYaml,
+} from '../../lib/yamlParser';
 
 interface ScaffoldFromTableModalProps {
   open: boolean;
@@ -21,6 +24,7 @@ interface ScaffoldFromTableModalProps {
     targetFilePath: string;
     datasourceName: string;
     datasourceId: string;
+    entityName: string;
   }) => void;
 }
 
@@ -44,8 +48,9 @@ export function ScaffoldFromTableModal({
   const [selectedTableKey, setSelectedTableKey] = useState<string>('');
   const [entityName, setEntityName] = useState<string>('');
   const [targetFilePath, setTargetFilePath] = useState<string>(activeFilePath || 'domain.yaml');
-  const [mode, setMode] = useState<'replace' | 'merge'>('replace');
+  const [mode, setMode] = useState<'replace' | 'merge'>('merge');
   const [schemasInput, setSchemasInput] = useState<string>('public');
+  const [showYamlPreview, setShowYamlPreview] = useState<boolean>(false);
 
   const crawlMutation = useCrawlDatasourceMutation();
 
@@ -119,6 +124,12 @@ export function ScaffoldFromTableModal({
     });
   }, [activeSnapshot, selectedDatasource, currentDomain, entityName]);
 
+  const visualPreview = useMemo(() => {
+    if (!activeSnapshot) return null;
+    const safeEntity = entityName.trim() || activeSnapshot.table_name;
+    return buildScaffoldPreviewSummary(activeSnapshot, safeEntity);
+  }, [activeSnapshot, entityName]);
+
   useEffect(() => {
     if (!open) return;
     function onKeyDown(e: KeyboardEvent) {
@@ -157,13 +168,14 @@ export function ScaffoldFromTableModal({
   }
 
   function handleApply() {
-    if (!selectedDatasource || !generatedYaml) return;
+    if (!selectedDatasource || !generatedYaml || !activeSnapshot) return;
     onApplyYaml({
       yaml: generatedYaml,
       mode,
       targetFilePath: targetFilePath.trim() || 'domain.yaml',
       datasourceName: selectedDatasource.name,
       datasourceId: selectedDatasource.id,
+      entityName: entityName.trim() || activeSnapshot.table_name,
     });
     onClose();
   }
@@ -187,7 +199,7 @@ export function ScaffoldFromTableModal({
           <div>
             <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--sl-accent)]">
               <Sparkles className="w-3.5 h-3.5" />
-              <span>YAML SCAFFOLD</span>
+              <span>VISUAL TABLE SCAFFOLD</span>
             </div>
             <h3 id="scaffold-modal-title" className="text-base font-bold tracking-tight">
               {t('models.scaffold.title')}
@@ -373,23 +385,116 @@ export function ScaffoldFromTableModal({
                     </div>
                   </div>
 
-                  {activeSnapshot && (
-                    <div className="space-y-1.5">
+                  {activeSnapshot && visualPreview && (
+                    <div data-testid="scaffold-visual-preview" className="space-y-2.5">
                       <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
                         <span className="inline-flex items-center gap-1">
                           <Table2 className="w-3.5 h-3.5 text-[var(--sl-accent)]" />
-                          <span>{t('models.scaffold.previewHeading')}</span>
+                          <span>{t('models.scaffold.visualPreviewHeading')}</span>
                         </span>
-                        <span>
-                          {activeSnapshot.schema_name}.{activeSnapshot.table_name}
-                        </span>
+                        <span>{visualPreview.physicalTable}</span>
                       </div>
-                      <pre
-                        data-testid="scaffold-yaml-preview"
-                        className="max-h-56 overflow-auto rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--sl-ink)]"
-                      >
-                        {generatedYaml}
-                      </pre>
+
+                      <div className="rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] p-3 space-y-2.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--sl-amber-soft)] text-[var(--sl-amber)] border border-[var(--sl-amber)]/30">
+                            <Key className="w-3 h-3" />
+                            <span>
+                              {t('models.inspectorPrimaryKey')}: {visualPreview.primaryKey}
+                            </span>
+                          </span>
+                          {visualPreview.defaultTimeDimension && (
+                            <span className="px-2 py-0.5 rounded bg-[var(--sl-surface)] border border-[var(--sl-border)] text-[var(--sl-ink-muted)]">
+                              {t('models.inspectorDefaultTime')}: {visualPreview.defaultTimeDimension}
+                            </span>
+                          )}
+                          {visualPreview.partitionColumn && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--sl-amber-soft)] text-[var(--sl-amber)] border border-[var(--sl-amber)]/30">
+                              <Layers className="w-3 h-3" />
+                              <span>
+                                {t('models.badgePartition')}: {visualPreview.partitionColumn}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-mono uppercase text-[var(--sl-ink-subtle)]">
+                            {t('models.inspectorDimensions')} ({visualPreview.dimensions.length})
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                            {visualPreview.dimensions.map((d) => (
+                              <span
+                                key={d.name}
+                                className="px-2 py-0.5 rounded border border-[var(--sl-border)] bg-[var(--sl-surface)] text-[var(--sl-ink)]"
+                              >
+                                {d.name} <span className="text-[10px] text-[var(--sl-ink-subtle)]">:{d.type}</span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+
+                        {visualPreview.measures.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="text-[10px] font-mono uppercase text-[var(--sl-ink-subtle)]">
+                              {t('models.inspectorMeasures')} ({visualPreview.measures.length})
+                            </div>
+                            <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                              {visualPreview.measures.map((m) => (
+                                <span
+                                  key={m.name}
+                                  className="px-2 py-0.5 rounded border border-[var(--sl-emerald)]/30 bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)]"
+                                >
+                                  {m.name} <span className="text-[10px] opacity-80">:{m.type}</span>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-mono uppercase text-[var(--sl-ink-subtle)]">
+                            {t('models.scaffold.starterMetrics')} ({visualPreview.starterMetrics.length})
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                            {visualPreview.starterMetrics.map((sm) => (
+                              <span
+                                key={sm.name}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--sl-accent)]/30 bg-[var(--sl-accent-soft)] text-[var(--sl-accent)]"
+                              >
+                                <Calculator className="w-3 h-3" />
+                                <span>
+                                  {sm.name} = {sm.expression}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Optional Collapsed Raw YAML Preview */}
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowYamlPreview((prev) => !prev)}
+                          className="inline-flex items-center gap-1 text-[11px] font-mono text-[var(--sl-ink-subtle)] hover:text-[var(--sl-accent)]"
+                        >
+                          {showYamlPreview ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          )}
+                          <span>{t('models.scaffold.previewHeading')}</span>
+                        </button>
+                        {showYamlPreview && (
+                          <pre
+                            data-testid="scaffold-yaml-preview"
+                            className="mt-1.5 max-h-44 overflow-auto rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--sl-ink)]"
+                          >
+                            {generatedYaml}
+                          </pre>
+                        )}
+                      </div>
                     </div>
                   )}
                 </>

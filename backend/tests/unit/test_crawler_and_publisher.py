@@ -10,6 +10,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from semantic_layer.retrieval.embeddings import EmbeddingClient
 from semantic_layer.retrieval.search import PostgresSemanticAssetStore
@@ -80,6 +81,13 @@ class _FakeMetaCursor:
         if normalized.startswith("SELECT pg_advisory_xact_lock"):
             self.conn.db.advisory_locks.append(params[0])
             self._rows = [(None,)]
+            return
+
+        if normalized.startswith("SELECT id, tenant_id FROM domains WHERE name = %s FOR UPDATE"):
+            existing = self.conn.db.domains.get(params[0])
+            self._rows = (
+                [(existing["id"], existing["tenant_id"])] if existing is not None else []
+            )
             return
 
         if normalized.startswith("INSERT INTO domains"):
@@ -346,8 +354,6 @@ domain: {domain}
 display_name: Sales Analytics
 datasource: {datasource}
 timezone: Asia/Shanghai
-allowed_tenants:
-  - tenant_a
 entities:
   - name: sales_order
     display_name: 销售订单
@@ -813,6 +819,34 @@ async def test_model_publisher_degrades_gracefully_when_embeddings_fail_or_uncon
     assert len(res_partial.warnings) == 1
     assert meta_db.semantic_assets[0]["embedding"] == "[0.1,0.2]"
     assert all(asset["embedding"] is None for asset in meta_db.semantic_assets[1:])
+
+    # Cross-tenant re-publish is blocked by ModelPublisher.publish
+    from semantic_layer.domain.yaml_schema import DomainBundle
+    from semantic_layer.storage.publisher import DomainTenantForbiddenError
+
+    with pytest.raises(ValidationError):
+        DomainBundle.model_validate(
+            {
+                "version": "1.0",
+                "domain": "sales",
+                "datasource": "prod_pg",
+                "allowed_tenants": ["tenant_a"],
+            }
+        )
+
+    await pub_no_embed.publish(
+        "tenant_owned",
+        {"domain.yaml": _valid_single_yaml(domain="tenant_owned")},
+        created_by="alice",
+        tenant_id="tenant_a",
+    )
+    with pytest.raises(DomainTenantForbiddenError):
+        await pub_no_embed.publish(
+            "tenant_owned",
+            {"domain.yaml": _valid_single_yaml(domain="tenant_owned")},
+            created_by="bob",
+            tenant_id="tenant_b",
+        )
 
 
 @pytest.mark.asyncio

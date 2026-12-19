@@ -24,6 +24,7 @@ class DomainSnapshot:
     domain: str
     version_id: str
     compiled_ir: dict[str, Any]
+    tenant_id: str = "default"
 
 
 class PublishedDomainStore(Protocol):
@@ -52,21 +53,26 @@ class PostgresPublishedDomainStore:
     async def fetch_all_published(self) -> list[DomainSnapshot]:
         rows = await self._fetchall(
             """
-            SELECT d.name, d.published_version_id::text, mv.compiled_ir
+            SELECT d.name, d.published_version_id::text, mv.compiled_ir, d.tenant_id
             FROM domains d
             JOIN model_versions mv ON mv.id = d.published_version_id
             WHERE d.published_version_id IS NOT NULL
             """
         )
         return [
-            DomainSnapshot(domain=row[0], version_id=row[1], compiled_ir=row[2])
+            DomainSnapshot(
+                domain=row[0],
+                version_id=row[1],
+                compiled_ir=row[2],
+                tenant_id=str(row[3]) if row[3] else "default",
+            )
             for row in rows
         ]
 
     async def fetch_published_by_domain(self, domain: str) -> DomainSnapshot | None:
         rows = await self._fetchall(
             """
-            SELECT d.name, d.published_version_id::text, mv.compiled_ir
+            SELECT d.name, d.published_version_id::text, mv.compiled_ir, d.tenant_id
             FROM domains d
             JOIN model_versions mv ON mv.id = d.published_version_id
             WHERE d.name = %s AND d.published_version_id IS NOT NULL
@@ -76,7 +82,12 @@ class PostgresPublishedDomainStore:
         if not rows:
             return None
         row = rows[0]
-        return DomainSnapshot(domain=row[0], version_id=row[1], compiled_ir=row[2])
+        return DomainSnapshot(
+            domain=row[0],
+            version_id=row[1],
+            compiled_ir=row[2],
+            tenant_id=str(row[3]) if row[3] else "default",
+        )
 
     async def fetch_published_versions_map(self) -> dict[str, str]:
         rows = await self._fetchall(

@@ -222,7 +222,8 @@ async def test_hybrid_search_rrf_fusion_tie_break_top_k_and_hidden_dim_filter() 
             DomainSnapshot(
                 domain="sales",
                 version_id="11111111-1111-1111-1111-111111111111",
-                compiled_ir={"allowed_tenants": []},
+                compiled_ir={},
+                tenant_id="tenant-a",
             )
         ]
     )
@@ -333,7 +334,8 @@ async def test_hybrid_search_runs_embedding_and_tokenization_concurrently() -> N
             DomainSnapshot(
                 domain="sales",
                 version_id="11111111-1111-1111-1111-111111111111",
-                compiled_ir={"allowed_tenants": []},
+                compiled_ir={},
+                tenant_id="tenant-a",
             )
         ]
     )
@@ -381,7 +383,8 @@ async def test_hybrid_search_degrades_to_lexical_fallback_on_embedding_error() -
             DomainSnapshot(
                 domain="sales",
                 version_id="11111111-1111-1111-1111-111111111111",
-                compiled_ir={"allowed_tenants": []},
+                compiled_ir={},
+                tenant_id="tenant-a",
             )
         ]
     )
@@ -423,12 +426,14 @@ async def test_hybrid_search_tenant_scoping_and_forbidden_domain() -> None:
             DomainSnapshot(
                 domain="public_sales",
                 version_id=public_vid,
-                compiled_ir={"allowed_tenants": []},
+                compiled_ir={},
+                tenant_id="tenant-a",
             ),
             DomainSnapshot(
                 domain="vip_finance",
                 version_id=restricted_vid,
-                compiled_ir={"allowed_tenants": ["tenant-vip"]},
+                compiled_ir={},
+                tenant_id="tenant-vip",
             ),
         ]
     )
@@ -494,7 +499,8 @@ async def test_hybrid_search_returns_empty_without_hitting_store_when_no_visible
             DomainSnapshot(
                 domain="vip_only",
                 version_id="22222222-2222-2222-2222-222222222222",
-                compiled_ir={"allowed_tenants": ["tenant-vip"]},
+                compiled_ir={},
+                tenant_id="tenant-vip",
             )
         ]
     )

@@ -217,8 +217,13 @@ async def _build_service(
     require_rls: bool = False,
 ) -> AgentToolService:
     bundle = _sample_domain_bundle(require_rls=require_rls)
-    ir = build_domain_ir(bundle)
-    snap = DomainSnapshot(domain="sales", version_id="ver-1", compiled_ir=ir.to_dict())
+    ir = build_domain_ir(bundle, tenant_id="tenant-a")
+    snap = DomainSnapshot(
+        domain="sales",
+        version_id="ver-1",
+        compiled_ir=ir.to_dict(),
+        tenant_id="tenant-a",
+    )
     ir_cache = DomainIRCache(store=_FakeDomainStore({"sales": snap}), listen_dsn=None)
     await ir_cache.warm_up()
 
@@ -503,9 +508,11 @@ async def test_guardrail_blocks_increment_metric_for_all_rules() -> None:
         ],
         metrics=[MetricDef(name="valid_gmv", type="atomic", entity="sales_order", expression="SUM(amt)")],
     )
-    ir_rls = build_domain_ir(bundle_rls)
+    ir_rls = build_domain_ir(bundle_rls, tenant_id="tenant-a")
     ir_cache_rls = DomainIRCache(
-        store=_FakeDomainStore({"sales": DomainSnapshot("sales", "ver-rls", ir_rls.to_dict())}),
+        store=_FakeDomainStore(
+            {"sales": DomainSnapshot("sales", "ver-rls", ir_rls.to_dict(), tenant_id="tenant-a")}
+        ),
         listen_dsn=None,
     )
     await ir_cache_rls.warm_up()
@@ -589,14 +596,20 @@ async def test_guardrail_blocks_increment_metric_for_all_rules() -> None:
         version="1.0",
         domain="restricted_sales",
         datasource="pg_sales",
-        allowed_tenants=["tenant-other"],
         entities=_sample_domain_bundle().entities,
         metrics=_sample_domain_bundle().metrics,
     )
-    restricted_ir = build_domain_ir(restricted_bundle)
+    restricted_ir = build_domain_ir(restricted_bundle, tenant_id="tenant-other")
     restricted_cache = DomainIRCache(
         store=_FakeDomainStore(
-            {"restricted_sales": DomainSnapshot("restricted_sales", "ver-res", restricted_ir.to_dict())}
+            {
+                "restricted_sales": DomainSnapshot(
+                    "restricted_sales",
+                    "ver-res",
+                    restricted_ir.to_dict(),
+                    tenant_id="tenant-other",
+                )
+            }
         ),
         listen_dsn=None,
     )

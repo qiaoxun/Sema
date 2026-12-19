@@ -117,18 +117,18 @@ class RLSInjector:
             for node in grain.join_plan.joins:
                 touched.append((grain, node.entity_key, node.entity, node.alias))
 
-        if domain_ir.allowed_tenants:
+        if domain_ir.tenant_id is not None:
             if caller_context is None:
                 _raise_rls_error(
                     "RLS_CONTEXT_MISSING",
-                    "Authenticated caller context is required for tenant-restricted domains.",
+                    "Authenticated caller context is required for tenant-scoped domains.",
                     {"domain": domain_ir.domain},
                 )
             tenant_id = _claim(caller_context, "tenant_id")
             if _is_empty_claim(tenant_id):
                 _raise_rls_error(
                     "RLS_CONTEXT_MISSING",
-                    "A non-empty tenant_id is required for tenant-restricted domains.",
+                    "A non-empty tenant_id is required for tenant-scoped domains.",
                     {"domain": domain_ir.domain},
                 )
             _validate_claim_shape(tenant_id, policy=None, entity_key="<domain>")
@@ -138,7 +138,7 @@ class RLSInjector:
                     "tenant_id must be a scalar value for tenant authorization.",
                     {"domain": domain_ir.domain, "value_type": type(tenant_id).__name__},
                 )
-            if tenant_id not in domain_ir.allowed_tenants:
+            if tenant_id != domain_ir.tenant_id:
                 _raise_rls_error(
                     "TENANT_FORBIDDEN",
                     f"Tenant '{tenant_id}' is not authorized for domain '{domain_ir.domain}'.",

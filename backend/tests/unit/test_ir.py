@@ -66,7 +66,6 @@ def _make_sales_bundle() -> DomainBundle:
             "display_name": "Sales Analytics",
             "datasource": "prod_doris",
             "timezone": "Asia/Shanghai",
-            "allowed_tenants": ["tenant-a", "tenant-b"],
             "imports": [{"domain": "core_crm", "alias": "crm"}],
             "entities": [
                 {
@@ -297,10 +296,15 @@ def test_resolve_local_and_imported_entities_and_metrics_by_domain_and_alias() -
 
 def test_domain_ir_strict_rfc8259_json_round_trip() -> None:
     crm_ir = build_domain_ir(_make_crm_bundle())
-    sales_ir = build_domain_ir(_make_sales_bundle(), imported_irs={"core_crm": crm_ir})
+    sales_ir = build_domain_ir(
+        _make_sales_bundle(),
+        imported_irs={"core_crm": crm_ir},
+        tenant_id="tenant-a",
+    )
 
     payload = sales_ir.to_dict()
-    assert payload["allowed_tenants"] == ["tenant-a", "tenant-b"]
+    assert payload["tenant_id"] == "tenant-a"
+    assert "allowed_tenants" not in payload
     encoded_edges = [e for e in payload["edges"] if e["cardinality"] == "many_to_many"]
     assert len(encoded_edges) == 2
     assert all(e["weight"] == "inf" for e in encoded_edges)
@@ -311,7 +315,7 @@ def test_domain_ir_strict_rfc8259_json_round_trip() -> None:
     restored = DomainIR.from_dict(decoded)
 
     assert restored == sales_ir
-    assert restored.allowed_tenants == sales_ir.allowed_tenants
+    assert restored.tenant_id == "tenant-a"
     restored_m2m = [e for e in restored.edges_from("sales_order") if e.name == "to_tags"]
     assert len(restored_m2m) == 1
     assert math.isinf(restored_m2m[0].weight)

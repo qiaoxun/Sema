@@ -249,16 +249,8 @@ LEFT JOIN trgm_candidates t ON t.id = c.id
         ]
 
 
-def _extract_allowed_tenants(snapshot: DomainSnapshot) -> tuple[str, ...]:
-    raw = snapshot.compiled_ir.get("allowed_tenants")
-    if not raw:
-        return ()
-    return tuple(str(t) for t in raw if t is not None and str(t).strip())
-
-
 def _is_tenant_allowed(snapshot: DomainSnapshot, tenant_id: str) -> bool:
-    allowed = _extract_allowed_tenants(snapshot)
-    return not allowed or tenant_id in allowed
+    return snapshot.tenant_id == tenant_id
 
 
 def _visible_dimension_names(raw_dimensions: Any) -> list[str]:
@@ -304,6 +296,18 @@ class HybridSearchService:
         self._rrf_k = rrf_k
         self._candidate_multiplier = candidate_multiplier
         self._tokenizer = tokenizer
+
+    def update_runtime_config(
+        self,
+        *,
+        embedding_client: EmbeddingClient | None,
+        w_vec: float,
+        w_bm25: float,
+    ) -> None:
+        """Hot-update embedding client and hybrid search fusion weights."""
+        self._embedding_client = embedding_client
+        self._w_vec = w_vec
+        self._w_bm25 = w_bm25
 
     def _resolve_visible_snapshots(
         self,

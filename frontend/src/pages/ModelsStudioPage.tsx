@@ -3,12 +3,12 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileCode2,
   FilePlus2,
-  GitBranch,
   History,
-  Layers,
   Play,
   Plus,
   Rocket,
@@ -18,9 +18,20 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ModelAssetInspector } from '../components/models/ModelAssetInspector';
-import { ModelGraphView } from '../components/models/ModelGraphView';
+import {
+  ModelAssetInspector,
+  type InspectorTab,
+} from '../components/models/ModelAssetInspector';
+import {
+  ModelGraphView,
+  type ConnectionDraft,
+  type SelectedRelationshipKey,
+} from '../components/models/ModelGraphView';
 import { ScaffoldFromTableModal } from '../components/models/ScaffoldFromTableModal';
+import {
+  TablesPalette,
+  type DraggedTablePayload,
+} from '../components/models/TablesPalette';
 import {
   YamlCodeEditor,
   type ActiveLineTarget,
@@ -46,6 +57,22 @@ import {
   mergeScaffoldedYamlIntoFile,
   normalizeBundlePath,
   parseDomainBundleYaml,
+  removeEntityFromBundle,
+  removeGlossaryFromBundle,
+  removeMetricFromBundle,
+  removeRelationshipFromBundle,
+  scaffoldEntityYaml,
+  suggestRelationshipName,
+  updateDomainMetadataInBundle,
+  upsertEntityInBundle,
+  upsertGlossaryInBundle,
+  upsertMetricInBundle,
+  upsertRelationshipInBundle,
+  type DomainMetadataPatch,
+  type EntityPatchInput,
+  type GlossaryInput,
+  type MetricInput,
+  type RelationshipInput,
 } from '../lib/yamlParser';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -135,14 +162,21 @@ export function ModelsStudioPage() {
   const [fileError, setFileError] = useState<string | null>(null);
 
   const [validationResult, setValidationResult] = useState<ValidationResult | null>(null);
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState<boolean>(false);
   const [publishResult, setPublishResult] = useState<PublishResult | null>(null);
   const [publishError, setPublishError] = useState<string | null>(null);
   const [activeLine, setActiveLine] = useState<ActiveLineTarget | null>(null);
   const lineSeqRef = useRef<number>(0);
 
-  const [rightTab, setRightTab] = useState<'graph' | 'inspector'>('graph');
+  // Visual studio selection & layout state
+  const [paletteCollapsed, setPaletteCollapsed] = useState<boolean>(false);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('properties');
   const [selectedEntity, setSelectedEntity] = useState<string | null>(null);
+  const [selectedRelationship, setSelectedRelationship] =
+    useState<SelectedRelationshipKey | null>(null);
 
+  // Hidden-by-default YAML drawer + modals
+  const [yamlDrawerOpen, setYamlDrawerOpen] = useState<boolean>(false);
   const [scaffoldOpen, setScaffoldOpen] = useState<boolean>(false);
   const [versionsOpen, setVersionsOpen] = useState<boolean>(false);
   const [draftModalOpen, setDraftModalOpen] = useState<boolean>(false);
@@ -208,10 +242,12 @@ export function ModelsStudioPage() {
     setFiles(bundleFiles);
     setActiveFilePath('domain.yaml' in bundleFiles ? 'domain.yaml' : keys[0]);
     setValidationResult(null);
+    setDiagnosticsExpanded(false);
     setPublishResult(null);
     setPublishError(null);
     setActiveLine(null);
     setSelectedEntity(null);
+    setSelectedRelationship(null);
   }, [exportQuery.data, isDraftMode, selectedDomain]);
 
   const versionsQuery = useModelVersionsQuery(
@@ -221,23 +257,47 @@ export function ModelsStudioPage() {
 
   const preview = useMemo(() => parseDomainBundleYaml(files), [files]);
   const effectiveDomain = preview.domain || selectedDomain || 'new_domain';
-  const fileNames = useMemo(() => Object.keys(files).sort((a, b) => {
-    if (a === 'domain.yaml') return -1;
-    if (b === 'domain.yaml') return 1;
-    return a.localeCompare(b);
-  }), [files]);
+  const fileNames = useMemo(
+    () =>
+      Object.keys(files).sort((a, b) => {
+        if (a === 'domain.yaml') return -1;
+        if (b === 'domain.yaml') return 1;
+        return a.localeCompare(b);
+      }),
+    [files],
+  );
+
+  const existingPhysicalTables = useMemo(() => {
+    const set = new Set<string>();
+    for (const ent of preview.entities) {
+      if (ent.physicalTable) set.add(ent.physicalTable);
+    }
+    return set;
+  }, [preview.entities]);
 
   const activeContent = files[activeFilePath] ?? '';
+
+  function resetFeedbackBanners() {
+    setValidationResult(null);
+    setDiagnosticsExpanded(false);
+    setPublishResult(null);
+    setPublishError(null);
+  }
+
+  function applyBundleMutation(updater: (prev: Record<string, string>) => Record<string, string>) {
+    setFiles((prev) => updater(prev));
+    resetFeedbackBanners();
+  }
 
   function handleSelectDomain(domainName: string) {
     if (!domainName) return;
     lastLoadedExportRef.current = '';
     setSelectedDomain(domainName);
     setIsDraftMode(false);
-    setValidationResult(null);
-    setPublishResult(null);
-    setPublishError(null);
+    resetFeedbackBanners();
     setActiveLine(null);
+    setSelectedEntity(null);
+    setSelectedRelationship(null);
   }
 
   function handleOpenDraftModal() {
@@ -262,11 +322,10 @@ export function ModelsStudioPage() {
     setIsDraftMode(true);
     setFiles({ 'domain.yaml': yamlText });
     setActiveFilePath('domain.yaml');
-    setValidationResult(null);
-    setPublishResult(null);
-    setPublishError(null);
+    resetFeedbackBanners();
     setActiveLine(null);
     setSelectedEntity(null);
+    setSelectedRelationship(null);
     setDraftModalOpen(false);
   }
 
@@ -325,10 +384,12 @@ export function ModelsStudioPage() {
         payload: { files },
       });
       setValidationResult(res);
+      setDiagnosticsExpanded(res.issues.length > 0);
     } catch (err) {
       const extracted = extractValidationResultFromError(err);
       if (extracted) {
         setValidationResult(extracted);
+        setDiagnosticsExpanded(extracted.issues.length > 0);
       } else if (err instanceof ApiError) {
         setPublishError(`${err.errorCode}: ${err.message}`);
       } else if (err instanceof Error) {
@@ -352,7 +413,10 @@ export function ModelsStudioPage() {
       const extracted = extractValidationResultFromError(err);
       if (extracted) {
         setValidationResult(extracted);
-        setPublishError(`${t('models.publishFailedTitle')}: ${extracted.error_count} ${t('models.errorsCount')}`);
+        setDiagnosticsExpanded(extracted.issues.length > 0);
+        setPublishError(
+          `${t('models.publishFailedTitle')}: ${extracted.error_count} ${t('models.errorsCount')}`,
+        );
       } else if (err instanceof ApiError) {
         setPublishError(`${err.errorCode}: ${err.message}`);
       } else if (err instanceof Error) {
@@ -386,7 +450,7 @@ export function ModelsStudioPage() {
     );
   }
 
-  function handleJumpToIssue(issue: ValidationIssue) {
+  function handleOpenYamlAtIssue(issue: ValidationIssue) {
     const rawTarget = issue.file_path ? normalizeBundlePath(issue.file_path) : 'domain.yaml';
     const targetFile = rawTarget in files ? rawTarget : activeFilePath;
     if (targetFile !== activeFilePath) {
@@ -398,18 +462,40 @@ export function ModelsStudioPage() {
       line: issue.line ?? 1,
       seq: lineSeqRef.current,
     });
+    setYamlDrawerOpen(true);
+  }
+
+  function handleFocusIssue(issue: ValidationIssue) {
+    const assetId = issue.asset_id?.trim();
+    if (assetId) {
+      const matchedEntity = preview.entities.find((e) => e.name === assetId);
+      if (matchedEntity) {
+        setSelectedRelationship(null);
+        setSelectedEntity(matchedEntity.name);
+        setInspectorTab('properties');
+        return;
+      }
+      const matchedMetric = preview.metrics.find((m) => m.name === assetId);
+      if (matchedMetric) {
+        setInspectorTab('metrics');
+        return;
+      }
+    }
+    handleOpenYamlAtIssue(issue);
   }
 
   function handleApplyScaffold({
     yaml: scaffoldedYaml,
     mode,
     targetFilePath,
+    entityName,
   }: {
     yaml: string;
     mode: 'replace' | 'merge';
     targetFilePath: string;
     datasourceName: string;
     datasourceId: string;
+    entityName: string;
   }) {
     const normTarget = normalizeBundlePath(targetFilePath) || 'domain.yaml';
     setFiles((prev) => {
@@ -424,13 +510,154 @@ export function ModelsStudioPage() {
       };
     });
     setActiveFilePath(normTarget);
-    setValidationResult(null);
-    setPublishResult(null);
-    setPublishError(null);
+    resetFeedbackBanners();
+    setSelectedRelationship(null);
+    setSelectedEntity(entityName);
+    setInspectorTab('properties');
+  }
+
+  function handleAddTableFromPalette(payload: DraggedTablePayload): string | null {
+    const existingNames = new Set(preview.entities.map((e) => e.name));
+    let candidate = payload.snapshot.table_name;
+    let suffix = 2;
+    while (existingNames.has(candidate)) {
+      candidate = `${payload.snapshot.table_name}_${suffix}`;
+      suffix += 1;
+    }
+
+    const scaffoldedYaml = scaffoldEntityYaml({
+      domain: effectiveDomain,
+      datasourceName: preview.datasource || payload.datasourceName,
+      snapshot: payload.snapshot,
+      entityName: candidate,
+    });
+
+    const targetPath = 'domain.yaml' in files ? 'domain.yaml' : activeFilePath || 'domain.yaml';
+    setFiles((prev) => {
+      const existing = prev[targetPath] ?? '';
+      const nextContent = existing.trim()
+        ? mergeScaffoldedYamlIntoFile(existing, scaffoldedYaml, targetPath)
+        : scaffoldedYaml;
+      return {
+        ...prev,
+        [targetPath]: nextContent,
+      };
+    });
+    resetFeedbackBanners();
+    setSelectedRelationship(null);
+    setSelectedEntity(candidate);
+    setInspectorTab('properties');
+    return candidate;
+  }
+
+  function handleCreateRelationshipFromDrag(draft: ConnectionDraft) {
+    const sourceEnt = preview.entities.find((e) => e.name === draft.sourceEntity);
+    if (!sourceEnt) return;
+    const targetEnt = preview.entities.find((e) => e.name === draft.targetEntity);
+
+    const tgtCol =
+      draft.targetColumn ||
+      targetEnt?.primaryKey ||
+      targetEnt?.dimensions[0]?.name ||
+      'id';
+    const srcCol =
+      draft.sourceColumn ||
+      sourceEnt.dimensions.find((d) => d.name === tgtCol)?.name ||
+      sourceEnt.dimensions.find((d) => d.name === `${draft.targetEntity}_id`)?.name ||
+      sourceEnt.primaryKey ||
+      sourceEnt.dimensions[0]?.name ||
+      tgtCol;
+
+    const relName = suggestRelationshipName(sourceEnt, draft.targetEntity);
+    const joinOn = `${draft.sourceEntity}.${srcCol} = ${draft.targetEntity}.${tgtCol}`;
+
+    applyBundleMutation((prev) =>
+      upsertRelationshipInBundle(prev, draft.sourceEntity, null, {
+        name: relName,
+        targetEntity: draft.targetEntity,
+        cardinality: 'many_to_one',
+        joinOn,
+        joinType: 'left',
+        isDefault: false,
+      }),
+    );
+
+    setSelectedEntity(draft.sourceEntity);
+    setSelectedRelationship({
+      sourceEntity: draft.sourceEntity,
+      targetEntity: draft.targetEntity,
+      name: relName,
+    });
+    setInspectorTab('properties');
+  }
+
+  function handleUpdateDomainMeta(patch: DomainMetadataPatch) {
+    applyBundleMutation((prev) => updateDomainMetadataInBundle(prev, patch));
+  }
+
+  function handleUpdateEntity(entityName: string, patch: EntityPatchInput) {
+    applyBundleMutation((prev) => upsertEntityInBundle(prev, entityName, patch));
+  }
+
+  function handleRemoveEntity(entityName: string) {
+    applyBundleMutation((prev) => removeEntityFromBundle(prev, entityName));
+    if (selectedEntity === entityName) {
+      setSelectedEntity(null);
+    }
+    if (
+      selectedRelationship &&
+      (selectedRelationship.sourceEntity === entityName ||
+        selectedRelationship.targetEntity === entityName)
+    ) {
+      setSelectedRelationship(null);
+    }
+  }
+
+  function handleSaveRelationship(
+    sourceEntity: string,
+    originalMatch: { name: string; targetEntity: string } | null,
+    input: RelationshipInput,
+  ) {
+    applyBundleMutation((prev) =>
+      upsertRelationshipInBundle(prev, sourceEntity, originalMatch, input),
+    );
+    setSelectedRelationship({
+      sourceEntity,
+      targetEntity: input.targetEntity,
+      name: input.name,
+    });
+  }
+
+  function handleRemoveRelationship(
+    sourceEntity: string,
+    relName: string,
+    targetEntity: string,
+  ) {
+    applyBundleMutation((prev) =>
+      removeRelationshipFromBundle(prev, sourceEntity, relName, targetEntity),
+    );
+    setSelectedRelationship(null);
+    setSelectedEntity(sourceEntity);
+  }
+
+  function handleSaveMetric(originalName: string | null, input: MetricInput) {
+    applyBundleMutation((prev) => upsertMetricInBundle(prev, originalName, input));
+  }
+
+  function handleRemoveMetric(metricName: string) {
+    applyBundleMutation((prev) => removeMetricFromBundle(prev, metricName));
+  }
+
+  function handleSaveGlossary(originalTerm: string | null, input: GlossaryInput) {
+    applyBundleMutation((prev) => upsertGlossaryInBundle(prev, originalTerm, input));
+  }
+
+  function handleRemoveGlossary(term: string) {
+    applyBundleMutation((prev) => removeGlossaryFromBundle(prev, term));
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3.5">
       {/* Header & Domain Toolbar */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
         <div>
@@ -452,7 +679,7 @@ export function ModelsStudioPage() {
               aria-label={t('models.domainLabel')}
               value={isDraftMode ? '' : selectedDomain}
               onChange={(e) => handleSelectDomain(e.target.value)}
-              className="px-2.5 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] text-xs font-mono text-[var(--sl-ink)] min-w-[170px]"
+              className="px-2.5 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] text-xs font-mono text-[var(--sl-ink)] min-w-[160px]"
             >
               {isDraftMode && (
                 <option value="">
@@ -534,6 +761,20 @@ export function ModelsStudioPage() {
           >
             <History className="w-3.5 h-3.5" />
             <span>{t('models.versionsButton')}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="toggle-yaml-drawer-btn"
+            onClick={() => setYamlDrawerOpen((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-mono transition-colors ${
+              yamlDrawerOpen
+                ? 'border-[var(--sl-accent)] bg-[var(--sl-accent-soft)] text-[var(--sl-accent)] font-semibold'
+                : 'border-[var(--sl-border-strong)] bg-[var(--sl-surface)] text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)] hover:border-[var(--sl-accent)]'
+            }`}
+          >
+            <FileCode2 className="w-3.5 h-3.5" />
+            <span>{t('models.yamlDrawerToggle')}</span>
           </button>
         </div>
       </div>
@@ -633,269 +874,357 @@ export function ModelsStudioPage() {
         </div>
       )}
 
-      {/* Main Split Workspace: Editor (Left) + Graph / Inspector (Right) */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-        {/* Left Pane: Multi-File YAML Bundle + CodeMirror Editor */}
-        <div className="xl:col-span-7 sl-card rounded-lg overflow-hidden flex flex-col">
-          {/* File Tabs & Add File Bar */}
-          <div className="px-3 py-2 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-                <FileCode2 className="w-3.5 h-3.5 text-[var(--sl-accent)]" />
-                <span>{t('models.filesHeading')}</span>
-              </div>
+      {/* Visual-First 3-Zone Studio: Tables Palette (Left) + Interactive Graph (Center) + Inspector (Right) */}
+      <div className="flex flex-col xl:flex-row gap-3.5 items-stretch">
+        <div className={paletteCollapsed ? 'xl:w-11 shrink-0' : 'w-full xl:w-64 shrink-0'}>
+          <TablesPalette
+            datasources={datasources}
+            domainDatasourceName={preview.datasource}
+            contextDatasourceId={datasourceParam}
+            existingPhysicalTables={existingPhysicalTables}
+            collapsed={paletteCollapsed}
+            onToggleCollapse={() => setPaletteCollapsed((prev) => !prev)}
+            onAddTable={(payload) => {
+              handleAddTableFromPalette(payload);
+            }}
+          />
+        </div>
 
-              <form onSubmit={handleAddFile} className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  aria-label={t('models.addFilePlaceholder')}
-                  value={newFileInput}
-                  onChange={(e) => setNewFileInput(e.target.value)}
-                  placeholder={t('models.addFilePlaceholder')}
-                  className="px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-[11px] font-mono text-[var(--sl-ink)] w-44"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] hover:border-[var(--sl-accent)] text-[11px] font-medium text-[var(--sl-ink)]"
-                >
-                  <FilePlus2 className="w-3 h-3 text-[var(--sl-accent)]" />
-                  <span>{t('models.addFileButton')}</span>
-                </button>
-              </form>
-            </div>
-
-            {fileError && (
-              <div className="text-[11px] font-mono text-[var(--sl-crimson)]">{fileError}</div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-1.5" role="tablist">
-              {fileNames.map((filePath) => {
-                const isActive = activeFilePath === filePath;
-                const fileIssueCount =
-                  validationResult?.issues.filter((iss) => {
-                    const normIss = iss.file_path ? normalizeBundlePath(iss.file_path) : 'domain.yaml';
-                    return normIss === normalizeBundlePath(filePath);
-                  }).length ?? 0;
-
-                return (
-                  <div
-                    key={filePath}
-                    className={`inline-flex items-center rounded border text-xs font-mono transition-colors ${
-                      isActive
-                        ? 'border-[var(--sl-accent)] bg-[var(--sl-accent-soft)] text-[var(--sl-accent)] font-semibold'
-                        : 'border-[var(--sl-border)] bg-[var(--sl-bg)] text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      onClick={() => setActiveFilePath(filePath)}
-                      className="px-2.5 py-1 flex items-center gap-1.5"
-                    >
-                      <span>{filePath}</span>
-                      {fileIssueCount > 0 && (
-                        <span className="px-1 rounded-full bg-[var(--sl-crimson)] text-white text-[9px] leading-tight">
-                          {fileIssueCount}
-                        </span>
-                      )}
-                    </button>
-                    {fileNames.length > 1 && (
-                      <button
-                        type="button"
-                        aria-label={`${t('models.deleteFileButton')} ${filePath}`}
-                        onClick={() => handleDeleteFile(filePath)}
-                        className="pr-1.5 text-[var(--sl-ink-subtle)] hover:text-[var(--sl-crimson)]"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* CodeMirror 6 Editor */}
-          {exportQuery.isLoading && !isDraftMode ? (
-            <div className="h-[460px] flex items-center justify-center text-xs font-mono text-[var(--sl-ink-subtle)]">
-              {t('models.loadingBundle')}
-            </div>
-          ) : (
-            <YamlCodeEditor
-              filePath={activeFilePath}
-              value={activeContent}
-              onChange={handleUpdateActiveFile}
-              issues={validationResult?.issues ?? []}
-              activeLine={activeLine}
-            />
-          )}
-
-          {/* FR-203 Validation Diagnostics Panel */}
-          <div
-            data-testid="validation-diagnostics-panel"
-            className="border-t border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] p-3 space-y-2"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
-                {t('models.diagnosticsHeading')}
-              </div>
-
-              {validationResult ? (
-                <div className="flex items-center gap-2 font-mono text-xs">
-                  <span
-                    data-testid="validation-status-badge"
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
-                      validationResult.valid
-                        ? 'border-[var(--sl-emerald)]/30 bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)]'
-                        : 'border-[var(--sl-crimson)]/35 bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)]'
-                    }`}
-                  >
-                    {validationResult.valid ? (
-                      <CheckCircle2 className="w-3 h-3" />
-                    ) : (
-                      <AlertCircle className="w-3 h-3" />
-                    )}
-                    <span>
-                      {validationResult.valid
-                        ? t('models.validationValid')
-                        : t('models.validationInvalid')}
-                    </span>
-                  </span>
-                  <span className="text-[11px] text-[var(--sl-ink-muted)]">
-                    {validationResult.error_count} {t('models.errorsCount')} ·{' '}
-                    {validationResult.warning_count} {t('models.warningsCount')}
-                  </span>
-                </div>
-              ) : (
-                <span className="font-mono text-[11px] text-[var(--sl-ink-subtle)]">
-                  {t('models.validationNotRun')}
+        {/* Center Interactive Drag-and-Drop Graph Canvas */}
+        <div className="flex-1 min-w-0 sl-card rounded-lg overflow-hidden flex flex-col">
+          <div className="px-3.5 py-2 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-mono text-xs font-bold text-[var(--sl-ink)] truncate">
+                {preview.displayName || effectiveDomain}
+              </span>
+              {preview.datasource && (
+                <span className="font-mono text-[10px] px-2 py-0.5 rounded border border-[var(--sl-border)] bg-[var(--sl-bg)] text-[var(--sl-ink-muted)] truncate max-w-[160px]">
+                  ds: {preview.datasource}
                 </span>
               )}
             </div>
 
-            {validationResult && validationResult.issues.length === 0 && (
-              <div className="text-xs font-mono text-[var(--sl-emerald)]">
-                {t('models.noIssues')}
-              </div>
-            )}
-
-            {validationResult && validationResult.issues.length > 0 && (
-              <div className="max-h-44 overflow-y-auto space-y-1.5">
-                {validationResult.issues.map((issue, idx) => {
-                  const fileLabel = issue.file_path ?? 'domain.yaml';
-                  const lineLabel = issue.line ?? 1;
-                  const isError = issue.severity === 'ERROR';
-                  return (
-                    <button
-                      key={`${issue.rule_id}-${fileLabel}-${lineLabel}-${idx}`}
-                      type="button"
-                      data-testid={`diagnostic-issue-${idx}`}
-                      onClick={() => handleJumpToIssue(issue)}
-                      className={`w-full text-left px-2.5 py-2 rounded border text-xs transition-colors ${
-                        isError
-                          ? 'border-[var(--sl-crimson)]/30 bg-[var(--sl-crimson-soft)]/50 hover:bg-[var(--sl-crimson-soft)]'
-                          : 'border-[var(--sl-amber)]/30 bg-[var(--sl-amber-soft)]/50 hover:bg-[var(--sl-amber-soft)]'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-                        <span
-                          className={`font-semibold ${
-                            isError ? 'text-[var(--sl-crimson)]' : 'text-[var(--sl-amber)]'
-                          }`}
-                        >
-                          [{issue.severity}] {issue.rule_id} ({fileLabel}:{lineLabel})
-                        </span>
-                        <span className="text-[10px] text-[var(--sl-ink-subtle)]">
-                          {t('models.jumpToLine')}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 text-[var(--sl-ink)]">{issue.message}</div>
-                      {issue.remediation && (
-                        <div className="mt-0.5 text-[11px] text-[var(--sl-ink-muted)]">
-                          {issue.remediation}
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
+            {(selectedEntity || selectedRelationship) && (
+              <div className="text-[11px] font-mono text-[var(--sl-ink-muted)] truncate">
+                {selectedRelationship ? (
+                  <span>
+                    {selectedRelationship.sourceEntity} → {selectedRelationship.targetEntity} (
+                    <strong className="text-[var(--sl-accent)]">{selectedRelationship.name}</strong>)
+                  </span>
+                ) : (
+                  <span>
+                    Entity: <strong className="text-[var(--sl-accent)]">{selectedEntity}</strong>
+                  </span>
+                )}
               </div>
             )}
           </div>
+
+          {(modelsQuery.isLoading || (exportQuery.isLoading && !isDraftMode)) ? (
+            <div className="h-[580px] flex items-center justify-center text-xs font-mono text-[var(--sl-ink-subtle)]">
+              {t('models.loadingBundle')}
+            </div>
+          ) : (
+            <ModelGraphView
+              preview={preview}
+              selectedEntity={selectedEntity}
+              selectedRelationship={selectedRelationship}
+              onSelectEntity={(entName) => {
+                setSelectedRelationship(null);
+                setSelectedEntity(entName);
+                setInspectorTab('properties');
+              }}
+              onSelectRelationship={(rel) => {
+                setSelectedEntity(rel.sourceEntity);
+                setSelectedRelationship(rel);
+                setInspectorTab('properties');
+              }}
+              onClearSelection={() => {
+                setSelectedRelationship(null);
+                setSelectedEntity(null);
+              }}
+              onCreateRelationship={handleCreateRelationshipFromDrag}
+              onDropTable={handleAddTableFromPalette}
+            />
+          )}
         </div>
 
-        {/* Right Pane: Synchronized Graph + Asset Inspector */}
-        <div className="xl:col-span-5 sl-card rounded-lg overflow-hidden flex flex-col">
-          <div className="px-3 py-2 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightTab === 'graph'}
-                onClick={() => setRightTab('graph')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded text-xs font-semibold transition-colors ${
-                  rightTab === 'graph'
-                    ? 'bg-[var(--sl-accent-soft)] text-[var(--sl-accent)]'
-                    : 'text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'
-                }`}
-              >
-                <GitBranch className="w-3.5 h-3.5" />
-                <span>{t('models.tabGraph')}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightTab === 'inspector'}
-                onClick={() => setRightTab('inspector')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded text-xs font-semibold transition-colors ${
-                  rightTab === 'inspector'
-                    ? 'bg-[var(--sl-accent-soft)] text-[var(--sl-accent)]'
-                    : 'text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'
-                }`}
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span>{t('models.tabInspector')}</span>
-              </button>
-            </div>
+        {/* Right Contextual Visual Editor & Asset Inspector */}
+        <div className="w-full xl:w-[370px] shrink-0 sl-card rounded-lg overflow-hidden">
+          <ModelAssetInspector
+            preview={preview}
+            datasources={datasources}
+            selectedEntity={selectedEntity}
+            selectedRelationship={selectedRelationship}
+            activeTab={inspectorTab}
+            onTabChange={setInspectorTab}
+            onSelectEntity={(entName) => {
+              setSelectedRelationship(null);
+              setSelectedEntity(entName);
+            }}
+            onSelectRelationship={(rel) => setSelectedRelationship(rel)}
+            onUpdateDomainMeta={handleUpdateDomainMeta}
+            onUpdateEntity={handleUpdateEntity}
+            onRemoveEntity={handleRemoveEntity}
+            onSaveRelationship={handleSaveRelationship}
+            onRemoveRelationship={handleRemoveRelationship}
+            onSaveMetric={handleSaveMetric}
+            onRemoveMetric={handleRemoveMetric}
+            onSaveGlossary={handleSaveGlossary}
+            onRemoveGlossary={handleRemoveGlossary}
+            onOpenYamlDrawer={() => setYamlDrawerOpen(true)}
+          />
+        </div>
+      </div>
 
-            {preview.datasource && (
-              <span className="font-mono text-[10px] px-2 py-0.5 rounded border border-[var(--sl-border)] bg-[var(--sl-bg)] text-[var(--sl-ink-muted)] truncate max-w-[160px]">
-                ds: {preview.datasource}
+      {/* Compact Collapsible Validation Status & Diagnostics Bar */}
+      <div
+        data-testid="validation-diagnostics-panel"
+        className="sl-card rounded-lg overflow-hidden"
+      >
+        <div className="px-4 py-2.5 bg-[var(--sl-surface-elevated)] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
+              {t('models.diagnosticsHeading')}
+            </span>
+
+            {validationResult ? (
+              <div className="flex items-center gap-2 font-mono text-xs">
+                <span
+                  data-testid="validation-status-badge"
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                    validationResult.valid
+                      ? 'border-[var(--sl-emerald)]/30 bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)]'
+                      : 'border-[var(--sl-crimson)]/35 bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)]'
+                  }`}
+                >
+                  {validationResult.valid ? (
+                    <CheckCircle2 className="w-3 h-3" />
+                  ) : (
+                    <AlertCircle className="w-3 h-3" />
+                  )}
+                  <span>
+                    {validationResult.valid
+                      ? t('models.validationValid')
+                      : t('models.validationInvalid')}
+                  </span>
+                </span>
+                <span className="text-[11px] text-[var(--sl-ink-muted)]">
+                  {validationResult.error_count} {t('models.errorsCount')} ·{' '}
+                  {validationResult.warning_count} {t('models.warningsCount')}
+                </span>
+              </div>
+            ) : (
+              <span className="font-mono text-[11px] text-[var(--sl-ink-subtle)]">
+                {t('models.validationNotRun')}
               </span>
             )}
           </div>
 
-          {rightTab === 'graph' ? (
-            <div>
-              <ModelGraphView
-                preview={preview}
-                selectedEntity={selectedEntity}
-                onSelectEntity={(entName) => setSelectedEntity(entName)}
-              />
-              {selectedEntity && (
-                <div className="px-3.5 py-2 border-t border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] flex items-center justify-between text-xs font-mono">
-                  <span className="text-[var(--sl-ink-muted)]">
-                    Selected: <strong className="text-[var(--sl-ink)]">{selectedEntity}</strong>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setRightTab('inspector')}
-                    className="text-[var(--sl-accent)] font-semibold hover:underline"
-                  >
-                    {t('models.tabInspector')} →
-                  </button>
-                </div>
+          {validationResult && validationResult.issues.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setDiagnosticsExpanded((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-[11px] font-mono text-[var(--sl-accent)] hover:underline"
+            >
+              {diagnosticsExpanded ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
               )}
-            </div>
-          ) : (
-            <ModelAssetInspector
-              preview={preview}
-              selectedEntity={selectedEntity}
-              onSelectEntity={(entName) => setSelectedEntity(entName)}
-            />
+              <span>
+                {diagnosticsExpanded ? t('models.hideIssues') : t('models.showIssues')} (
+                {validationResult.issues.length})
+              </span>
+            </button>
           )}
         </div>
+
+        {validationResult && validationResult.issues.length === 0 && (
+          <div className="px-4 py-2 border-t border-[var(--sl-border)] text-xs font-mono text-[var(--sl-emerald)]">
+            {t('models.noIssues')}
+          </div>
+        )}
+
+        {validationResult && diagnosticsExpanded && validationResult.issues.length > 0 && (
+          <div className="p-3 border-t border-[var(--sl-border)] max-h-52 overflow-y-auto space-y-1.5 bg-[var(--sl-surface)]">
+            {validationResult.issues.map((issue, idx) => {
+              const fileLabel = issue.file_path ?? 'domain.yaml';
+              const lineLabel = issue.line ?? 1;
+              const isError = issue.severity === 'ERROR';
+              return (
+                <div
+                  key={`${issue.rule_id}-${fileLabel}-${lineLabel}-${idx}`}
+                  data-testid={`diagnostic-issue-${idx}`}
+                  className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded border text-xs ${
+                    isError
+                      ? 'border-[var(--sl-crimson)]/30 bg-[var(--sl-crimson-soft)]/50'
+                      : 'border-[var(--sl-amber)]/30 bg-[var(--sl-amber-soft)]/50'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleFocusIssue(issue)}
+                    className="flex-1 text-left"
+                  >
+                    <div
+                      className={`font-mono text-[11px] font-semibold ${
+                        isError ? 'text-[var(--sl-crimson)]' : 'text-[var(--sl-amber)]'
+                      }`}
+                    >
+                      [{issue.severity}] {issue.rule_id} ({fileLabel}:{lineLabel})
+                    </div>
+                    <div className="mt-0.5 text-[var(--sl-ink)]">{issue.message}</div>
+                    {issue.remediation && (
+                      <div className="mt-0.5 text-[11px] text-[var(--sl-ink-muted)]">
+                        {issue.remediation}
+                      </div>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`diagnostic-yaml-jump-${idx}`}
+                    onClick={() => handleOpenYamlAtIssue(issue)}
+                    className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] hover:border-[var(--sl-accent)] font-mono text-[10px] text-[var(--sl-accent)]"
+                  >
+                    <FileCode2 className="w-3 h-3" />
+                    <span>{t('models.jumpToLine')}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
+
+      {/* Optional Slide-Over YAML Source Drawer (Hidden by Default) */}
+      {yamlDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setYamlDrawerOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('models.yamlDrawerTitle')}
+            data-testid="yaml-source-drawer"
+            className="w-full max-w-3xl h-full bg-[var(--sl-surface)] border-l border-[var(--sl-border-strong)] shadow-2xl flex flex-col"
+          >
+            <div className="px-4 py-3 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FileCode2 className="w-4 h-4 text-[var(--sl-accent)]" />
+                <div>
+                  <h3 className="text-sm font-bold">{t('models.yamlDrawerTitle')}</h3>
+                  <p className="text-[11px] text-[var(--sl-ink-muted)]">
+                    {t('models.yamlDrawerSubtitle')}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setYamlDrawerOpen(false)}
+                aria-label={t('common.close')}
+                className="p-1.5 rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* File Tabs & Add File Bar */}
+            <div className="px-3.5 py-2.5 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
+                  <span>{t('models.filesHeading')}</span>
+                </div>
+
+                <form onSubmit={handleAddFile} className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    aria-label={t('models.addFilePlaceholder')}
+                    value={newFileInput}
+                    onChange={(e) => setNewFileInput(e.target.value)}
+                    placeholder={t('models.addFilePlaceholder')}
+                    className="px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-[11px] font-mono text-[var(--sl-ink)] w-44"
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] hover:border-[var(--sl-accent)] text-[11px] font-medium text-[var(--sl-ink)]"
+                  >
+                    <FilePlus2 className="w-3 h-3 text-[var(--sl-accent)]" />
+                    <span>{t('models.addFileButton')}</span>
+                  </button>
+                </form>
+              </div>
+
+              {fileError && (
+                <div className="text-[11px] font-mono text-[var(--sl-crimson)]">{fileError}</div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1.5" role="tablist">
+                {fileNames.map((filePath) => {
+                  const isActive = activeFilePath === filePath;
+                  const fileIssueCount =
+                    validationResult?.issues.filter((iss) => {
+                      const normIss = iss.file_path
+                        ? normalizeBundlePath(iss.file_path)
+                        : 'domain.yaml';
+                      return normIss === normalizeBundlePath(filePath);
+                    }).length ?? 0;
+
+                  return (
+                    <div
+                      key={filePath}
+                      className={`inline-flex items-center rounded border text-xs font-mono transition-colors ${
+                        isActive
+                          ? 'border-[var(--sl-accent)] bg-[var(--sl-accent-soft)] text-[var(--sl-accent)] font-semibold'
+                          : 'border-[var(--sl-border)] bg-[var(--sl-bg)] text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        onClick={() => setActiveFilePath(filePath)}
+                        className="px-2.5 py-1 flex items-center gap-1.5"
+                      >
+                        <span>{filePath}</span>
+                        {fileIssueCount > 0 && (
+                          <span className="px-1 rounded-full bg-[var(--sl-crimson)] text-white text-[9px] leading-tight">
+                            {fileIssueCount}
+                          </span>
+                        )}
+                      </button>
+                      {fileNames.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`${t('models.deleteFileButton')} ${filePath}`}
+                          onClick={() => handleDeleteFile(filePath)}
+                          className="pr-1.5 text-[var(--sl-ink-subtle)] hover:text-[var(--sl-crimson)]"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <YamlCodeEditor
+                filePath={activeFilePath}
+                value={activeContent}
+                onChange={handleUpdateActiveFile}
+                issues={validationResult?.issues ?? []}
+                activeLine={activeLine}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Scaffold from Table Modal */}
       <ScaffoldFromTableModal

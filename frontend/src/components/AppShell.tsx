@@ -10,6 +10,7 @@ import {
   Moon,
   ScrollText,
   Shield,
+  SlidersHorizontal,
   Sun,
   Terminal,
   Users,
@@ -26,6 +27,7 @@ interface NavItem {
   labelKey: TranslationKey;
   icon: ComponentType<{ className?: string }>;
   adminOnly: boolean;
+  platformAdminOnly?: boolean;
   code: string;
 }
 
@@ -36,6 +38,14 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/playground', labelKey: 'nav.playground', icon: Terminal, adminOnly: false, code: '03' },
   { to: '/audit', labelKey: 'nav.audit', icon: ScrollText, adminOnly: true, code: '04' },
   { to: '/users', labelKey: 'nav.users', icon: Users, adminOnly: true, code: '05' },
+  {
+    to: '/settings',
+    labelKey: 'nav.settings',
+    icon: SlidersHorizontal,
+    adminOnly: true,
+    platformAdminOnly: true,
+    code: '06',
+  },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -60,7 +70,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   }
 
   const visibleNavItems = NAV_ITEMS.filter(
-    (item) => !item.adminOnly || caller.is_admin,
+    (item) =>
+      (!item.adminOnly || caller.is_admin) &&
+      (!item.platformAdminOnly || caller.is_platform_admin),
   );
 
   const activeItem =

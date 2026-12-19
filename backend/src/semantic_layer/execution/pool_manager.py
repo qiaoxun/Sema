@@ -169,6 +169,10 @@ class DatasourcePoolManager(WarehouseAdapterResolver):
     def strict_readonly(self) -> bool:
         return self._strict_readonly
 
+    @strict_readonly.setter
+    def strict_readonly(self, value: bool) -> None:
+        self._strict_readonly = bool(value)
+
     def _lock_for(self, datasource: str) -> asyncio.Lock:
         lock = self._locks.get(datasource)
         if lock is None:

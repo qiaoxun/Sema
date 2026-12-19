@@ -56,6 +56,10 @@ class DomainNotFoundError(PublishError, LookupError):
     """Raised when a requested published domain does not exist."""
 
 
+class DomainTenantForbiddenError(PublishError, PermissionError):
+    """Raised when attempting to publish a domain owned by a different tenant."""
+
+
 class PublishDatasourceNotFoundError(PublishError, LookupError):
     """Raised when the bundle's referenced datasource does not exist in metadata DB."""
 
@@ -86,7 +90,6 @@ class DomainSummary(BaseModel):
     published_version_id: UUID | None = None
     version_num: int | None = None
     checksum_sha256: str | None = None
-    allowed_tenants: list[str] = Field(default_factory=list)
     updated_at: datetime | None = None
 
 
@@ -106,12 +109,9 @@ class ModelVersionSummary(BaseModel):
 
 def _domain_visible_to_tenant(
     domain_tenant_id: str | None,
-    allowed_tenants: Sequence[str],
     tenant_id: str,
 ) -> bool:
-    if domain_tenant_id is not None:
-        return domain_tenant_id == tenant_id
-    return not allowed_tenants or tenant_id in allowed_tenants
+    return domain_tenant_id == tenant_id
 
 
 def _normalize_bundle_path(raw_path: str) -> str:
@@ -292,6 +292,10 @@ class ModelPublisher:
         self._embedding_client = embedding_client
         self._ir_cache_channel = ir_cache_channel
 
+    def update_embedding_client(self, embedding_client: EmbeddingClient | None) -> None:
+        """Hot-update the embedding client used when publishing models."""
+        self._embedding_client = embedding_client
+
     def _parse_and_validate(
         self, files: Mapping[str, str]
     ) -> tuple[LoadedYAMLBundle | None, ValidationResult]:
@@ -397,7 +401,10 @@ class ModelPublisher:
             )
             raise PublishValidationError(mismatch_result)
 
-        domain_ir = build_domain_ir(bundle)
+        resolved_tenant = (
+            tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else "default"
+        )
+        domain_ir = build_domain_ir(bundle, tenant_id=resolved_tenant)
         cards = _enrich_cards_with_enum_values(build_asset_cards(bundle, domain_ir), bundle)
         embeddings, warnings = await self._compute_card_embeddings(cards)
 
@@ -419,6 +426,18 @@ class ModelPublisher:
         ):
             await cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (domain,))
 
+            await cur.execute(
+                "SELECT id, tenant_id FROM domains WHERE name = %s FOR UPDATE",
+                (domain,),
+            )
+            existing_dom = await cur.fetchone()
+            if existing_dom is not None:
+                existing_tenant = str(existing_dom[1]) if existing_dom[1] else "default"
+                if existing_tenant != resolved_tenant:
+                    raise DomainTenantForbiddenError(
+                        f"Domain '{domain}' belongs to another tenant."
+                    )
+
             if explicit_ds_id is not None:
                 ds_id = explicit_ds_id
             else:
@@ -438,13 +457,12 @@ class ModelPublisher:
                 INSERT INTO domains (id, name, tenant_id, display_name, datasource_id)
                 VALUES (%s, %s, %s, %s, %s)
                 ON CONFLICT (name) DO UPDATE SET
-                    tenant_id = COALESCE(EXCLUDED.tenant_id, domains.tenant_id),
                     display_name = EXCLUDED.display_name,
                     datasource_id = EXCLUDED.datasource_id,
                     updated_at = now()
                 RETURNING id
                 """,
-                (candidate_domain_id, domain, tenant_id, bundle.display_name, ds_id),
+                (candidate_domain_id, domain, resolved_tenant, bundle.display_name, ds_id),
             )
             dom_row = await cur.fetchone()
             assert dom_row is not None
@@ -583,30 +601,14 @@ class ModelPublisher:
             d.published_version_id,
             mv.version_num,
             mv.checksum_sha256,
-            mv.compiled_ir,
             d.updated_at
         FROM domains d
         LEFT JOIN datasources ds ON ds.id = d.datasource_id
         LEFT JOIN model_versions mv ON mv.id = d.published_version_id
         """
         if tenant_id is not None:
-            sql = (
-                base_sql
-                + """
-                WHERE (
-                    d.tenant_id = %s
-                    OR (
-                        d.tenant_id IS NULL
-                        AND (
-                            COALESCE(jsonb_array_length(mv.compiled_ir -> 'allowed_tenants'), 0) = 0
-                            OR (mv.compiled_ir -> 'allowed_tenants') ? %s
-                        )
-                    )
-                )
-                ORDER BY d.name
-                """
-            )
-            params: tuple[Any, ...] = (tenant_id, tenant_id)
+            sql = base_sql + "\nWHERE d.tenant_id = %s\nORDER BY d.name\n"
+            params: tuple[Any, ...] = (tenant_id,)
         else:
             sql = base_sql + "\nORDER BY d.name\n"
             params = ()
@@ -617,17 +619,6 @@ class ModelPublisher:
 
         summaries: list[DomainSummary] = []
         for row in rows:
-            compiled_ir = row[8]
-            if isinstance(compiled_ir, str):
-                compiled_ir = json.loads(compiled_ir)
-            raw_allowed = (
-                compiled_ir.get("allowed_tenants", ())
-                if isinstance(compiled_ir, Mapping)
-                else ()
-            )
-            allowed_tenants = [
-                str(item) for item in raw_allowed if isinstance(item, str) and item
-            ]
             summary = DomainSummary(
                 domain=str(row[0]),
                 display_name=row[1],
@@ -641,11 +632,10 @@ class ModelPublisher:
                 ),
                 version_num=int(row[6]) if row[6] is not None else None,
                 checksum_sha256=row[7],
-                allowed_tenants=allowed_tenants,
-                updated_at=row[9],
+                updated_at=row[8],
             )
             if tenant_id is not None and not _domain_visible_to_tenant(
-                summary.tenant_id, summary.allowed_tenants, tenant_id
+                summary.tenant_id, tenant_id
             ):
                 continue
             summaries.append(summary)

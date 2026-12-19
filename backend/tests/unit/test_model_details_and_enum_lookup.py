@@ -68,21 +68,29 @@ class _FakeDomainStore:
         return {k: v.version_id for k, v in self.snapshots_map.items()}
 
 
-async def _make_cache(bundles: list[DomainBundle]) -> DomainIRCache:
+async def _make_cache(
+    bundles: list[DomainBundle],
+    tenant_ids: dict[str, str] | None = None,
+) -> DomainIRCache:
     snaps: dict[str, DomainSnapshot] = {}
     for idx, bundle in enumerate(bundles, start=1):
-        ir = build_domain_ir(bundle)
+        resolved_tenant = (tenant_ids or {}).get(
+            bundle.domain,
+            "tenant-vip" if bundle.domain == "finance" else "tenant-a",
+        )
+        ir = build_domain_ir(bundle, tenant_id=resolved_tenant)
         snaps[bundle.domain] = DomainSnapshot(
             domain=bundle.domain,
             version_id=f"00000000-0000-0000-0000-00000000000{idx}",
             compiled_ir=ir.to_dict(),
+            tenant_id=resolved_tenant,
         )
     cache = DomainIRCache(store=_FakeDomainStore(snaps), listen_dsn=None)
     await cache.warm_up()
     return cache
 
 
-def _sales_bundle(*, allowed_tenants: list[str] | None = None, virtual_view: bool = False) -> DomainBundle:
+def _sales_bundle(*, virtual_view: bool = False) -> DomainBundle:
     region_mapping = {
         "EAST_CHINA": ["华东", "华东区"],
         "NORTH_CHINA": ["华北", "华北区"],
@@ -118,7 +126,6 @@ def _sales_bundle(*, allowed_tenants: list[str] | None = None, virtual_view: boo
         display_name="Sales Analytics",
         datasource="prod_pg",
         timezone="Asia/Shanghai",
-        allowed_tenants=allowed_tenants or [],
         entities=[
             EntityDef(
                 name="sales_order",
@@ -283,7 +290,6 @@ def _restricted_bundle() -> DomainBundle:
         domain="finance",
         display_name="Finance Secret",
         datasource="fin_pg",
-        allowed_tenants=["tenant-vip"],
         entities=[
             EntityDef(
                 name="ledger_entry",
@@ -440,6 +446,7 @@ async def test_model_details_caches_domain_ir_per_version_id(
         domain="sales",
         version_id="00000000-0000-0000-0000-000000000099",
         compiled_ir=snap.compiled_ir,
+        tenant_id="tenant-a",
     )
     await service.get_details(GetModelDetailsRequest(entity_names=["sales_order"]), _caller())
     assert calls == 2

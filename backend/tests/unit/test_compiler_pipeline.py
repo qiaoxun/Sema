@@ -36,7 +36,7 @@ def _build_commerce_ir(
     *,
     virtual_order: bool = False,
     virtual_customer: bool = False,
-    allowed_tenants: tuple[str, ...] = (),
+    tenant_id: str | None = None,
     sales_order_rls_policies: tuple[dict[str, Any], ...] = (),
 ) -> DomainIR:
     customer_source = (
@@ -67,7 +67,6 @@ def _build_commerce_ir(
             "domain": "commerce",
             "datasource": "prod_pg",
             "timezone": "Asia/Shanghai",
-            "allowed_tenants": list(allowed_tenants),
             "entities": [
                 {
                     "name": "region",
@@ -254,7 +253,7 @@ def _build_commerce_ir(
             ],
         }
     )
-    return build_domain_ir(bundle)
+    return build_domain_ir(bundle, tenant_id=tenant_id)
 
 
 @pytest.mark.parametrize("dialect", ALL_DIALECTS)
@@ -374,7 +373,7 @@ def test_bare_pipeline_runs_default_ast_guard(monkeypatch: pytest.MonkeyPatch) -
 
 def test_bare_pipeline_enforces_default_rls_injector() -> None:
     domain_ir = _build_commerce_ir(
-        allowed_tenants=("T1",),
+        tenant_id="T1",
         sales_order_rls_policies=(
             {"name": "tenant", "column": "tenant_id", "context_key": "tenant_id"},
         ),

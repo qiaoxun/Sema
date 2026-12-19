@@ -405,6 +405,26 @@ class AgentToolService:
         self._audit_sink: AuditSink = audit_sink or NoopAuditSink()
         self._max_limit_rows = max_limit_rows
 
+    def update_runtime_config(
+        self,
+        *,
+        embedding_client: Any | None,
+        w_vec: float,
+        w_bm25: float,
+        strict_readonly: bool,
+    ) -> None:
+        """Hot-update search weights/embeddings and strict readonly enforcement."""
+        if self._search_service is not None and hasattr(
+            self._search_service, "update_runtime_config"
+        ):
+            self._search_service.update_runtime_config(
+                embedding_client=embedding_client,
+                w_vec=w_vec,
+                w_bm25=w_bm25,
+            )
+        if self._query_executor is not None:
+            self._query_executor.strict_readonly = bool(strict_readonly)
+
     async def _emit_audit(self, event: AuditEvent) -> None:
         try:
             await self._audit_sink.record(event)

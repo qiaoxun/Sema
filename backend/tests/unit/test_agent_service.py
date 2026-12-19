@@ -89,14 +89,19 @@ class _FakeDomainStore:
         return {k: v.version_id for k, v in self.snapshots_map.items()}
 
 
-async def _make_cache(bundles: list[DomainBundle]) -> DomainIRCache:
+async def _make_cache(
+    bundles: list[DomainBundle],
+    tenant_ids: dict[str, str] | None = None,
+) -> DomainIRCache:
     snaps: dict[str, DomainSnapshot] = {}
     for idx, bundle in enumerate(bundles, start=1):
-        ir = build_domain_ir(bundle)
+        resolved_tenant = (tenant_ids or {}).get(bundle.domain, "tenant-a")
+        ir = build_domain_ir(bundle, tenant_id=resolved_tenant)
         snaps[bundle.domain] = DomainSnapshot(
             domain=bundle.domain,
             version_id=f"00000000-0000-0000-0000-00000000000{idx}",
             compiled_ir=ir.to_dict(),
+            tenant_id=resolved_tenant,
         )
     cache = DomainIRCache(store=_FakeDomainStore(snaps), listen_dsn=None)
     await cache.warm_up()
@@ -107,7 +112,6 @@ def _sales_bundle(
     *,
     domain: str = "sales",
     datasource: str = "prod_doris",
-    allowed_tenants: list[str] | None = None,
     metric_name: str = "valid_gmv",
 ) -> DomainBundle:
     return DomainBundle(
@@ -116,7 +120,6 @@ def _sales_bundle(
         display_name=f"{domain.title()} Analytics",
         datasource=datasource,
         timezone="Asia/Shanghai",
-        allowed_tenants=allowed_tenants or [],
         entities=[
             EntityDef(
                 name="sales_order",
@@ -392,7 +395,6 @@ async def test_execute_semantic_query_domain_resolution_and_tenant_checks() -> N
         _sales_bundle(
             domain="finance_secret",
             datasource="pg_fin",
-            allowed_tenants=["tenant-vip"],
             metric_name="ebitda",
         ),
         _sales_bundle(
@@ -401,7 +403,7 @@ async def test_execute_semantic_query_domain_resolution_and_tenant_checks() -> N
             metric_name="ad_spend",
         ),
     ]
-    cache = await _make_cache(bundles)
+    cache = await _make_cache(bundles, tenant_ids={"finance_secret": "tenant-vip"})
     adapter = _FakeAdapter(rows=[{"ad_spend": "500"}])
     resolver = _FakeAdapterResolver({"pg_mkt": (adapter, "postgresql", ("SELECT",))})
     audit = _RecordingAuditSink()
@@ -688,7 +690,7 @@ async def test_audit_sink_failure_never_breaks_query_response() -> None:
 
 @pytest.mark.asyncio
 async def test_delegated_tools_and_explain_query_lineage() -> None:
-    cache = await _make_cache([_sales_bundle(allowed_tenants=["tenant-vip"])])
+    cache = await _make_cache([_sales_bundle()], tenant_ids={"sales": "tenant-vip"})
     rate_limiter = InMemoryRateLimiter(capacity=1, refill_per_sec=0.01, clock=lambda: 100.0)
     adapter = _FakeAdapter(rows=[{"region_code": "EAST_CHINA"}])
     resolver = _FakeAdapterResolver({"prod_doris": (adapter, "doris", ("SELECT",))})

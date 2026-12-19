@@ -175,7 +175,6 @@ describe('Auth, i18n, Theme, AppShell & Overview', () => {
               published_version_id: '33333333-3333-3333-3333-333333333333',
               version_num: 4,
               checksum_sha256: 'deadbeef',
-              allowed_tenants: ['acme'],
               updated_at: '2026-12-17T00:00:00Z',
             },
           ],
@@ -201,6 +200,7 @@ describe('Auth, i18n, Theme, AppShell & Overview', () => {
 
     renderConsole(['/']);
 
+    await user.click(await screen.findByTestId('login-tab-token'));
     const tokenInput = await screen.findByLabelText(/Bearer JWT Token/i);
     await user.type(tokenInput, 'valid-jwt-token');
     await user.click(screen.getByRole('button', { name: /Sign In/i }));
@@ -298,5 +298,89 @@ describe('Auth, i18n, Theme, AppShell & Overview', () => {
 
     // Ensure no admin endpoints were called for non-admin
     expect(requestedUrls.some((u) => u.includes('/api/v1/admin/'))).toBe(false);
+  });
+
+  it('signs in with username and password via POST /api/v1/auth/login and surfaces auth errors', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('sl_locale', 'en-US');
+
+    const adminCaller = {
+      tenant_id: 'default',
+      user_id: 'admin',
+      roles: ['admin', 'platform_admin'],
+      org_scopes: [],
+      allow_unbounded_partition_scan: true,
+      can_view_compiled_sql: true,
+      trace_id: 'trace-pw-login-1',
+      is_admin: true,
+      is_platform_admin: true,
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        return jsonResponse({ detail: 'Missing credentials' }, 401);
+      }
+      if (url.endsWith('/api/v1/auth/login')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { username?: string; password?: string };
+        if (parsed.username === 'admin' && parsed.password === 'local-console-change-2026') {
+          return jsonResponse(
+            {
+              access_token: 'issued-jwt-from-login',
+              token_type: 'bearer',
+              expires_in: 28800,
+              caller: adminCaller,
+            },
+            200,
+            { 'X-Trace-Id': 'trace-pw-login-1' },
+          );
+        }
+        return jsonResponse(
+          {
+            detail: {
+              error_code: 'INVALID_CREDENTIALS',
+              message: 'Invalid username or password',
+            },
+          },
+          401,
+        );
+      }
+      if (url.endsWith('/healthz')) {
+        return jsonResponse({ status: 'ok' }, 200);
+      }
+      if (url.endsWith('/readyz')) {
+        return jsonResponse({ status: 'ready' }, 200);
+      }
+      if (url.endsWith('/api/v1/admin/datasources') || url.endsWith('/api/v1/admin/models')) {
+        return jsonResponse([], 200);
+      }
+      if (url.includes('/api/v1/admin/audit/queries')) {
+        return jsonResponse({ items: [], total: 0, limit: 5, offset: 0 }, 200);
+      }
+      return jsonResponse({ detail: `Unhandled ${url}` }, 404);
+    });
+
+    renderConsole(['/']);
+
+    const usernameInput = await screen.findByLabelText(/Username/i);
+    const passwordInput = screen.getByLabelText('Password', { selector: 'input' });
+
+    await user.type(usernameInput, 'admin');
+    await user.type(passwordInput, 'wrong-password');
+    await user.click(screen.getByRole('button', { name: /Sign In/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'INVALID_CREDENTIALS: Invalid username or password',
+    );
+    expect(sessionStorage.getItem('sl_bearer_token')).toBeNull();
+
+    await user.clear(passwordInput);
+    await user.type(passwordInput, 'local-console-change-2026');
+    await user.click(screen.getByRole('button', { name: /Sign In/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('admin')).toBeInTheDocument();
+    });
+    expect(sessionStorage.getItem('sl_bearer_token')).toBe('issued-jwt-from-login');
   });
 });

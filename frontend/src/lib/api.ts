@@ -389,6 +389,60 @@ export interface ReadyzResponse {
   ir_cache?: boolean;
 }
 
+export type SystemSettingsCategory =
+  | 'retrieval'
+  | 'auth'
+  | 'pools'
+  | 'observability'
+  | 'mcp'
+  | 'boot';
+
+export type SystemSettingsApplyMode = 'hot' | 'restart_required' | 'read_only';
+
+export type SystemSettingsValueType =
+  | 'string'
+  | 'nullable_string'
+  | 'int'
+  | 'float'
+  | 'bool'
+  | 'string_list'
+  | 'secret'
+  | 'enum';
+
+export interface SystemSettingsItem {
+  key: string;
+  category: SystemSettingsCategory;
+  value_type: SystemSettingsValueType;
+  apply_mode: SystemSettingsApplyMode;
+  description: string;
+  secret: boolean;
+  editable: boolean;
+  value: unknown;
+  env_default: unknown;
+  configured: boolean;
+  modified: boolean;
+  restart_pending: boolean;
+  options: string[];
+  min_value: number | null;
+  max_value: number | null;
+}
+
+export interface SystemSettingsSnapshot {
+  version: number;
+  updated_at: string | null;
+  updated_by: string | null;
+  pending_restart_keys: string[];
+  items: SystemSettingsItem[];
+}
+
+export interface EmbeddingTestResponse {
+  ok: boolean;
+  latency_ms: number;
+  dimension: number | null;
+  error: string | null;
+  error_reason: string | null;
+}
+
 const TOKEN_STORAGE_KEY = 'sl_bearer_token';
 
 let lastTraceId: string | null = null;

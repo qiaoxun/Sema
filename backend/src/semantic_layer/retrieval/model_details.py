@@ -3,6 +3,7 @@ from __future__ import annotations
 import difflib
 from collections import deque
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Any
 
 from semantic_layer.auth.context import CallerContext
@@ -85,12 +86,14 @@ class DomainIRResolver:
         if cached is not None and cached[0] == snapshot.version_id:
             return cached[1]
         domain_ir = DomainIR.from_dict(snapshot.compiled_ir)
+        if domain_ir.tenant_id != snapshot.tenant_id:
+            domain_ir = replace(domain_ir, tenant_id=snapshot.tenant_id)
         self._parsed_by_domain[snapshot.domain] = (snapshot.version_id, domain_ir)
         return domain_ir
 
     @staticmethod
     def is_tenant_allowed(domain_ir: DomainIR, tenant_id: str) -> bool:
-        return not domain_ir.allowed_tenants or tenant_id in domain_ir.allowed_tenants
+        return domain_ir.tenant_id is not None and domain_ir.tenant_id == tenant_id
 
     def assert_tenant_allowed(self, domain_ir: DomainIR, caller: CallerContext) -> None:
         if not self.is_tenant_allowed(domain_ir, caller.tenant_id):

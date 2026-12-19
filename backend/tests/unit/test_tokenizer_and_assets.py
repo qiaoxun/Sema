@@ -20,7 +20,6 @@ def _make_sample_bundle() -> DomainBundle:
             "display_name": "销售分析域",
             "datasource": "prod_doris",
             "timezone": "Asia/Shanghai",
-            "allowed_tenants": ["tenant-a"],
             "entities": [
                 {
                     "name": "sales_order",

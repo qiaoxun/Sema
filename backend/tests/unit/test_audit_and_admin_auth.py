@@ -512,11 +512,12 @@ async def _build_agent_service(adapter: AsyncSQLAdapter, sink: _CapturingAuditSi
             )
         ],
     )
-    ir = build_domain_ir(bundle)
+    ir = build_domain_ir(bundle, tenant_id="tenant-a")
     snap = DomainSnapshot(
         domain="sales",
         version_id="00000000-0000-0000-0000-000000000001",
         compiled_ir=ir.to_dict(),
+        tenant_id="tenant-a",
     )
     cache = DomainIRCache(store=_FakeDomainStore({"sales": snap}), listen_dsn=None)
     await cache.warm_up()
@@ -793,32 +794,14 @@ def test_is_platform_admin_and_assert_tenant_access() -> None:
     # Tenant admin passes on own tenant
     assert_tenant_access(tenant_admin, "tenant-a", settings=cfg)
 
-    # Tenant admin passes on global domain (resource_tenant_id=None) ONLY when allowed_tenants includes caller
-    assert_tenant_access(
-        tenant_admin,
-        None,
-        settings=cfg,
-        allowed_tenants=("tenant-a", "tenant-b"),
-    )
-
     # Tenant admin blocked on another tenant -> 403 TENANT_FORBIDDEN
     with pytest.raises(HTTPException) as exc_cross:
         assert_tenant_access(tenant_admin, "tenant-b", settings=cfg)
     assert exc_cross.value.status_code == 403
     assert exc_cross.value.detail["error_code"] == "TENANT_FORBIDDEN"
 
-    # Tenant admin blocked on global resource (None) without matching allowed_tenants
+    # Tenant admin blocked when resource has no tenant_id -> 403 TENANT_FORBIDDEN
     with pytest.raises(HTTPException) as exc_global:
         assert_tenant_access(tenant_admin, None, settings=cfg)
     assert exc_global.value.status_code == 403
     assert exc_global.value.detail["error_code"] == "TENANT_FORBIDDEN"
-
-    with pytest.raises(HTTPException) as exc_unlisted:
-        assert_tenant_access(
-            tenant_admin,
-            None,
-            settings=cfg,
-            allowed_tenants=("tenant-b",),
-        )
-    assert exc_unlisted.value.status_code == 403
-    assert exc_unlisted.value.detail["error_code"] == "TENANT_FORBIDDEN"

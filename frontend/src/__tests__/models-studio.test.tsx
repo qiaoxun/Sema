@@ -14,7 +14,14 @@ import type {
 import { AuthProvider } from '../lib/auth';
 import { I18nProvider } from '../lib/i18n';
 import { ThemeProvider } from '../lib/theme';
-import { parseDomainBundleYaml, scaffoldEntityYaml } from '../lib/yamlParser';
+import {
+  parseDomainBundleYaml,
+  parseJoinExpression,
+  removeEntityFromBundle,
+  removeRelationshipFromBundle,
+  scaffoldEntityYaml,
+  upsertRelationshipInBundle,
+} from '../lib/yamlParser';
 
 function renderStudio(initialEntries: string[] = ['/models']) {
   const queryClient = new QueryClient({
@@ -96,7 +103,6 @@ function makeDomainSummary(overrides: Partial<DomainSummary> = {}): DomainSummar
     published_version_id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
     version_num: 3,
     checksum_sha256: 'abc123def456abc123def456abc123def456abc123def456abc123def456abcd',
-    allowed_tenants: [],
     updated_at: '2026-12-17T02:00:00Z',
     ...overrides,
   };
@@ -275,7 +281,7 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
     );
   });
 
-  it('loads domains, exports YAML bundle into editor, switches files, and renders graph & asset inspector', async () => {
+  it('hides YAML by default, renders expanded graph fields & visual inspector, and opens YAML drawer on demand', async () => {
     const user = userEvent.setup();
     const ds = makeDatasource();
     const domainSummary = makeDomainSummary();
@@ -300,50 +306,62 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
           files: SAMPLE_MULTI_FILE_BUNDLE,
         });
       }
+      if (url.endsWith(`/api/v1/admin/datasources/${ds.id}/snapshots`)) {
+        return jsonResponse([]);
+      }
       return jsonResponse({ detail: 'not found' }, 404);
     });
 
     renderStudio();
 
-    // Domain selector & exported YAML loaded into CodeMirror editor
-    await screen.findByRole('tab', { name: /entities\/customers\.yaml/i });
-    const editorContainer = await screen.findByTestId('yaml-code-editor');
-    expect(editorContainer).toHaveAttribute('data-active-file', 'domain.yaml');
-    await waitFor(() => {
-      expect(editorContainer.textContent).toContain('domain: commerce');
-    });
-
-    // React Flow graph renders entity nodes
+    // React Flow graph renders entity nodes + expanded field connector rows on load
     expect(await screen.findByTestId('graph-entity-node-orders')).toBeInTheDocument();
     expect(screen.getByTestId('graph-entity-node-customers')).toBeInTheDocument();
+    expect(screen.getByTestId('graph-field-row-orders-order_id')).toBeInTheDocument();
+    expect(screen.getByTestId('graph-field-row-customers-email')).toBeInTheDocument();
 
-    // Clicking a node selects it in synchronized state, and Asset Inspector shows badges/metrics/glossary
-    fireEvent.click(screen.getByTestId('graph-entity-node-customers'));
-    await user.click(screen.getByRole('tab', { name: /Asset Inspector/i }));
+    // YAML editor & drawer are hidden by default
+    expect(screen.queryByTestId('yaml-source-drawer')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('yaml-code-editor')).not.toBeInTheDocument();
 
+    // Inspector overview shows entities + badges, Metrics tab, and Glossary tab visually
     const inspector = await screen.findByTestId('model-asset-inspector');
     expect(within(inspector).getByTestId('inspector-entity-orders')).toBeInTheDocument();
     expect(within(inspector).getByText('hidden')).toBeInTheDocument();
     expect(within(inspector).getByText('pii_mask')).toBeInTheDocument();
     expect(within(inspector).getByText('partition')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('inspector-tab-metrics'));
     expect(within(inspector).getByTestId('inspector-metric-total_revenue')).toHaveTextContent('atomic');
     expect(within(inspector).getByTestId('inspector-metric-vip_revenue')).toHaveTextContent('derived');
     expect(within(inspector).getByTestId('inspector-metric-revenue_per_order')).toHaveTextContent('composite');
+
+    await user.click(screen.getByTestId('inspector-tab-glossary'));
     expect(within(inspector).getByText('GMV')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('inspector-tab-domain'));
     expect(within(inspector).getByText('What is total revenue by customer tier?')).toBeInTheDocument();
 
-    // Switch active file tab
-    await user.click(screen.getByRole('tab', { name: /entities\/customers\.yaml/i }));
-    expect(screen.getByTestId('yaml-code-editor')).toHaveAttribute(
+    // Power users can toggle the YAML drawer open and switch bundle files
+    await user.click(screen.getByTestId('toggle-yaml-drawer-btn'));
+    const drawer = await screen.findByTestId('yaml-source-drawer');
+    const editorContainer = within(drawer).getByTestId('yaml-code-editor');
+    expect(editorContainer).toHaveAttribute('data-active-file', 'domain.yaml');
+    await waitFor(() => {
+      expect(editorContainer.textContent).toContain('domain: commerce');
+    });
+
+    await user.click(within(drawer).getByRole('tab', { name: /entities\/customers\.yaml/i }));
+    expect(within(drawer).getByTestId('yaml-code-editor')).toHaveAttribute(
       'data-active-file',
       'entities/customers.yaml',
     );
     await waitFor(() => {
-      expect(screen.getByTestId('yaml-code-editor').textContent).toContain('dim_customers');
+      expect(within(drawer).getByTestId('yaml-code-editor').textContent).toContain('dim_customers');
     });
   });
 
-  it('scaffolds YAML from a crawled table snapshot and inserts it into the editor', async () => {
+  it('scaffolds entities visually from table snapshots (modal & left palette) without exposing raw YAML by default', async () => {
     const user = userEvent.setup();
     const ds = makeDatasource();
     const snapshots: StoredTableSnapshot[] = [
@@ -353,10 +371,22 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
         table_comment: 'Order facts',
         columns_json: [
           { name: 'order_id', type: 'bigint', nullable: false, comment: 'Order ID', is_pk: true },
+          { name: 'customer_id', type: 'bigint', nullable: false, comment: 'Customer FK', is_pk: false },
           { name: 'created_at', type: 'date', nullable: false, comment: 'Order date', is_pk: false },
           { name: 'order_amount', type: 'numeric(12,2)', nullable: true, comment: null, is_pk: false },
         ],
         partition_info: { type: 'RANGE', columns: ['created_at'] },
+        crawled_at: '2026-12-17T02:00:00Z',
+      },
+      {
+        schema_name: 'public',
+        table_name: 'dim_customers',
+        table_comment: 'Customers',
+        columns_json: [
+          { name: 'customer_id', type: 'bigint', nullable: false, comment: 'Customer PK', is_pk: true },
+          { name: 'tier', type: 'varchar(32)', nullable: true, comment: null, is_pk: false },
+        ],
+        partition_info: null,
         crawled_at: '2026-12-17T02:00:00Z',
       },
     ];
@@ -383,6 +413,7 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
     const contextBanner = await screen.findByTestId('datasource-context-banner');
     expect(contextBanner).toHaveTextContent('pg_analytics');
 
+    // Add first table via Scaffold modal (visual preview shown, YAML preview hidden by default)
     await user.click(within(contextBanner).getByRole('button', { name: /Scaffold from Table/i }));
     const modal = await screen.findByRole('dialog');
 
@@ -391,23 +422,114 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
     await user.clear(entityInput);
     await user.type(entityInput, 'orders');
 
-    const previewPre = within(modal).getByTestId('scaffold-yaml-preview');
-    expect(previewPre).toHaveTextContent('primary_key: order_id');
-    expect(previewPre).toHaveTextContent('default_time_dimension: created_at');
-    expect(previewPre).toHaveTextContent('expression: COUNT(order_id)');
-    expect(previewPre).toHaveTextContent('expression: SUM(order_amount)');
+    const visualPreview = within(modal).getByTestId('scaffold-visual-preview');
+    expect(visualPreview).toHaveTextContent('Primary Key: order_id');
+    expect(visualPreview).toHaveTextContent('Default Time Dim: created_at');
+    expect(visualPreview).toHaveTextContent('orders_count = COUNT(order_id)');
+    expect(visualPreview).toHaveTextContent('total_order_amount = SUM(order_amount)');
+    expect(within(modal).queryByTestId('scaffold-yaml-preview')).not.toBeInTheDocument();
 
-    await user.click(within(modal).getByRole('button', { name: /Insert into Editor/i }));
+    await user.click(within(modal).getByRole('button', { name: /Add to Model/i }));
 
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
-
     expect(await screen.findByTestId('graph-entity-node-orders')).toBeInTheDocument();
-    expect(screen.getByTestId('yaml-code-editor').textContent).toContain('primary_key: order_id');
+
+    // Add second table directly from left Tables Palette
+    const addDimCustomersBtn = await screen.findByTestId('palette-add-table-public.dim_customers');
+    await user.click(addDimCustomersBtn);
+    expect(await screen.findByTestId('graph-entity-node-dim_customers')).toBeInTheDocument();
   });
 
-  it('runs FR-203 Validate, displays line-numbered diagnostics, and jumps to target file & line', async () => {
+  it('supports visual editing of entities, relationships, metrics, and glossary without touching YAML', async () => {
+    const user = userEvent.setup();
+    const ds = makeDatasource();
+    const domainSummary = makeDomainSummary();
+    let validatedFiles: Record<string, string> | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/v1/auth/me')) {
+        return jsonResponse(makeCaller());
+      }
+      if (url.endsWith('/api/v1/admin/datasources')) {
+        return jsonResponse([ds]);
+      }
+      if (url.endsWith('/api/v1/admin/models')) {
+        return jsonResponse([domainSummary]);
+      }
+      if (url.endsWith('/api/v1/admin/models/commerce/export')) {
+        return jsonResponse({
+          domain: 'commerce',
+          files: SAMPLE_MULTI_FILE_BUNDLE,
+        });
+      }
+      if (url.endsWith(`/api/v1/admin/datasources/${ds.id}/snapshots`)) {
+        return jsonResponse([]);
+      }
+      if (url.endsWith('/api/v1/admin/models/commerce/validate') && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as { files: Record<string, string> };
+        validatedFiles = body.files;
+        return jsonResponse({ valid: true, error_count: 0, warning_count: 0, issues: [] });
+      }
+      return jsonResponse({ detail: 'not found' }, 404);
+    });
+
+    renderStudio();
+    expect(await screen.findByTestId('graph-entity-node-orders')).toBeInTheDocument();
+
+    // 1. Click 'orders' entity node -> opens EntityEditor in right pane
+    fireEvent.click(screen.getByTestId('graph-entity-node-orders'));
+    const entityEditor = await screen.findByTestId('entity-editor');
+    expect(entityEditor).toHaveTextContent('orders');
+
+    // Add a new dimension and toggle pii_mask
+    await user.type(within(entityEditor).getByPlaceholderText(/New dimension/i), 'sales_channel');
+    await user.click(within(entityEditor).getAllByRole('button', { name: /^Add$/i })[0]);
+    expect(await within(entityEditor).findByTestId('entity-dim-row-sales_channel')).toBeInTheDocument();
+
+    // Click existing relationship in EntityEditor -> opens RelationshipEditor
+    await user.click(within(entityEditor).getByRole('button', { name: /customer\s*→\s*customers/i }));
+    const relEditor = await screen.findByTestId('relationship-editor');
+    await user.selectOptions(within(relEditor).getByLabelText(/Join Type/i), 'inner');
+    await user.click(within(relEditor).getByTestId('save-relationship-btn'));
+
+    // 2. Add a new Metric visually
+    await user.click(screen.getByTestId('inspector-tab-metrics'));
+    await user.click(screen.getByTestId('add-metric-btn'));
+    const metricForm = await screen.findByTestId('metric-editor-form');
+    await user.type(within(metricForm).getByLabelText(/Metric Name/i), 'order_count');
+    await user.type(within(metricForm).getByLabelText(/^Expression$/i), 'COUNT(order_id)');
+    await user.click(within(metricForm).getByTestId('save-metric-btn'));
+    expect(await screen.findByTestId('inspector-metric-order_count')).toBeInTheDocument();
+
+    // 3. Add a new Glossary term visually
+    await user.click(screen.getByTestId('inspector-tab-glossary'));
+    await user.click(screen.getByTestId('add-glossary-btn'));
+    const glossaryForm = await screen.findByTestId('glossary-editor-form');
+    await user.type(within(glossaryForm).getByLabelText(/^Term$/i), 'AOV');
+    await user.type(within(glossaryForm).getByLabelText(/Synonyms/i), 'Average Order Value');
+    await user.click(within(glossaryForm).getByTestId('save-glossary-btn'));
+    expect(await screen.findByTestId('inspector-glossary-AOV')).toBeInTheDocument();
+
+    // Validate and assert all visual changes synced back to multi-file bundle cleanly
+    await user.click(screen.getByRole('button', { name: /Validate \(FR-203\)/i }));
+    expect(await screen.findByTestId('validation-status-badge')).toHaveTextContent('Valid');
+
+    expect(validatedFiles).not.toBeNull();
+    const parsedAfter = parseDomainBundleYaml(validatedFiles!);
+    expect(parsedAfter.parseError).toBeNull();
+    expect(parsedAfter.entities.find((e) => e.name === 'orders')?.dimensions.map((d) => d.name)).toContain(
+      'sales_channel',
+    );
+    expect(parsedAfter.relationships[0].joinType).toBe('inner');
+    expect(parsedAfter.metrics.map((m) => m.name)).toContain('order_count');
+    expect(parsedAfter.glossary.map((g) => g.term)).toContain('AOV');
+  });
+
+  it('runs FR-203 Validate, focuses visual assets, and opens YAML drawer on Jump to line', async () => {
     const user = userEvent.setup();
     const ds = makeDatasource();
     const domainSummary = makeDomainSummary();
@@ -432,6 +554,9 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
           files: SAMPLE_MULTI_FILE_BUNDLE,
         });
       }
+      if (url.endsWith(`/api/v1/admin/datasources/${ds.id}/snapshots`)) {
+        return jsonResponse([]);
+      }
       if (url.endsWith('/api/v1/admin/models/commerce/validate') && method === 'POST') {
         validatePayloadCaptured = JSON.parse(String(init?.body)) as Record<string, unknown>;
         return jsonResponse({
@@ -455,7 +580,7 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
     });
 
     renderStudio();
-    await screen.findByRole('tab', { name: /entities\/customers\.yaml/i });
+    expect(await screen.findByTestId('graph-entity-node-orders')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Validate \(FR-203\)/i }));
 
@@ -463,17 +588,21 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
     expect(statusBadge).toHaveTextContent('Validation Failed');
     expect(validatePayloadCaptured).toHaveProperty('files');
 
-    const issueBtn = await screen.findByTestId('diagnostic-issue-0');
-    expect(issueBtn).toHaveTextContent('[ERROR] VAL-002 (entities/customers.yaml:6)');
-    expect(issueBtn).toHaveTextContent("Entity 'customers' primary_key 'customer_id' is invalid.");
+    const issueCard = await screen.findByTestId('diagnostic-issue-0');
+    expect(issueCard).toHaveTextContent('[ERROR] VAL-002 (entities/customers.yaml:6)');
+    expect(issueCard).toHaveTextContent("Entity 'customers' primary_key 'customer_id' is invalid.");
 
-    // Clicking the diagnostic jumps editor to entities/customers.yaml line 6
-    await user.click(issueBtn);
-    await waitFor(() => {
-      const editor = screen.getByTestId('yaml-code-editor');
-      expect(editor).toHaveAttribute('data-active-file', 'entities/customers.yaml');
-      expect(editor).toHaveAttribute('data-active-line', '6');
-    });
+    // Clicking the issue focuses 'customers' visually in EntityEditor
+    await user.click(within(issueCard).getByText(/Entity 'customers'/i));
+    expect(await screen.findByTestId('entity-editor')).toHaveTextContent('customers');
+    expect(screen.queryByTestId('yaml-source-drawer')).not.toBeInTheDocument();
+
+    // Clicking Jump to line opens the YAML Drawer scrolled to entities/customers.yaml line 6
+    await user.click(screen.getByTestId('diagnostic-yaml-jump-0'));
+    const drawer = await screen.findByTestId('yaml-source-drawer');
+    const editor = within(drawer).getByTestId('yaml-code-editor');
+    expect(editor).toHaveAttribute('data-active-file', 'entities/customers.yaml');
+    expect(editor).toHaveAttribute('data-active-line', '6');
   });
 
   it('publishes domain showing version_num, assets_indexed, embedding warnings, version history, and triggers Export download', async () => {
@@ -529,6 +658,9 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
           files: SAMPLE_MULTI_FILE_BUNDLE,
         });
       }
+      if (url.endsWith(`/api/v1/admin/datasources/${ds.id}/snapshots`)) {
+        return jsonResponse([]);
+      }
       if (url.endsWith('/api/v1/admin/models/commerce/publish') && method === 'POST') {
         return jsonResponse({
           domain: 'commerce',
@@ -548,7 +680,7 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
     });
 
     renderStudio();
-    await screen.findByRole('tab', { name: /entities\/customers\.yaml/i });
+    expect(await screen.findByTestId('graph-entity-node-orders')).toBeInTheDocument();
 
     // Publish
     await user.click(screen.getByRole('button', { name: /^Publish$/i }));
@@ -586,5 +718,87 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
       writable: true,
       value: origRevokeObjectUrl,
     });
+  });
+
+  it('handles multi-file relationship upsert/delete, entity cascade cleanup, and table drag-drop onto canvas', async () => {
+    // Verify multi-file relationship mutation helpers preserve entities/customers.yaml & domain.yaml
+    expect(parseJoinExpression('orders.customer_id = customers.customer_id', 'orders', 'customers')).toEqual({
+      sourceColumn: 'customer_id',
+      targetColumn: 'customer_id',
+    });
+
+    const addedRel = upsertRelationshipInBundle(SAMPLE_MULTI_FILE_BUNDLE, 'orders', null, {
+      name: 'billing_customer',
+      targetEntity: 'customers',
+      cardinality: 'many_to_one',
+      joinOn: 'orders.billing_id = customers.customer_id',
+      joinType: 'inner',
+      isDefault: false,
+    });
+    const parsedAdded = parseDomainBundleYaml(addedRel);
+    expect(parsedAdded.parseError).toBeNull();
+    expect(parsedAdded.relationships).toHaveLength(2);
+    expect(addedRel['entities/customers.yaml']).toBe(SAMPLE_MULTI_FILE_BUNDLE['entities/customers.yaml']);
+
+    const removedRel = removeRelationshipFromBundle(addedRel, 'orders', 'billing_customer', 'customers');
+    expect(parseDomainBundleYaml(removedRel).relationships).toHaveLength(1);
+
+    // Deleting target entity removes dangling relationships on source entity
+    const cleaned = removeEntityFromBundle(addedRel, 'customers');
+    const parsedCleaned = parseDomainBundleYaml(cleaned);
+    expect(parsedCleaned.entities.map((e) => e.name)).toEqual(['orders']);
+    expect(parsedCleaned.relationships).toHaveLength(0);
+
+    // Render studio and drop a crawled table onto the ReactFlow canvas
+    const ds = makeDatasource();
+    const domainSummary = makeDomainSummary();
+    const snapshots: StoredTableSnapshot[] = [
+      {
+        schema_name: 'public',
+        table_name: 'dim_products',
+        table_comment: 'Products',
+        columns_json: [
+          { name: 'product_id', type: 'bigint', nullable: false, comment: 'Product PK', is_pk: true },
+          { name: 'category', type: 'varchar(64)', nullable: true, comment: null, is_pk: false },
+        ],
+        partition_info: null,
+        crawled_at: '2026-12-17T02:00:00Z',
+      },
+    ];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith('/api/v1/auth/me')) return jsonResponse(makeCaller());
+      if (url.endsWith('/api/v1/admin/datasources')) return jsonResponse([ds]);
+      if (url.endsWith('/api/v1/admin/models')) return jsonResponse([domainSummary]);
+      if (url.endsWith('/api/v1/admin/models/commerce/export')) {
+        return jsonResponse({ domain: 'commerce', files: SAMPLE_MULTI_FILE_BUNDLE });
+      }
+      if (url.endsWith(`/api/v1/admin/datasources/${ds.id}/snapshots`)) {
+        return jsonResponse(snapshots);
+      }
+      return jsonResponse({ detail: 'not found' }, 404);
+    });
+
+    renderStudio();
+    await screen.findByTestId('graph-entity-node-orders');
+    const canvas = await screen.findByTestId('model-graph-view');
+    await screen.findByTestId('palette-table-public.dim_products');
+
+    const dropPayload = JSON.stringify({
+      snapshot: snapshots[0],
+      datasourceName: ds.name,
+      datasourceId: ds.id,
+    });
+    fireEvent.drop(canvas, {
+      clientX: 300,
+      clientY: 220,
+      dataTransfer: {
+        getData: (mime: string) =>
+          mime === 'application/x-sl-table-snapshot' ? dropPayload : '',
+      },
+    });
+
+    expect(await screen.findByTestId('graph-entity-node-dim_products')).toBeInTheDocument();
   });
 });

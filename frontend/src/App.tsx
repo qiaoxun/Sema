@@ -10,8 +10,36 @@ import { LoginPage } from './pages/LoginPage';
 import { ModelsStudioPage } from './pages/ModelsStudioPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlaygroundPage } from './pages/PlaygroundPage';
+import { SystemSettingsPage } from './pages/SystemSettingsPage';
 import { UsersPage } from './pages/UsersPage';
 import { ChangePasswordPage } from './pages/ChangePasswordPage';
+
+function PlatformAdminRouteGuard({ children }: { children: ReactNode }) {
+  const { caller } = useAuth();
+  const { t } = useI18n();
+
+  if (!caller?.is_platform_admin) {
+    return (
+      <div className="sl-card rounded-lg p-6 space-y-3 max-w-xl">
+        <div className="flex items-center gap-2 text-[var(--sl-amber)]">
+          <Lock className="w-4 h-4" />
+          <h2 className="text-base font-bold">{t('common.platformAdminRequired')}</h2>
+        </div>
+        <p className="text-sm text-[var(--sl-ink-muted)]">
+          {t('common.platformAdminRequiredDesc')}
+        </p>
+        <Link
+          to="/"
+          className="inline-flex items-center px-3 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] hover:border-[var(--sl-accent)] text-xs font-medium transition-colors"
+        >
+          {t('common.backToOverview')}
+        </Link>
+      </div>
+    );
+  }
+
+  return <>{children}</>;
+}
 
 function AdminRouteGuard({ children }: { children: ReactNode }) {
   const { caller } = useAuth();
@@ -110,6 +138,14 @@ export function App() {
             <AdminRouteGuard>
               <UsersPage />
             </AdminRouteGuard>
+          }
+        />
+        <Route
+          path="/settings"
+          element={
+            <PlatformAdminRouteGuard>
+              <SystemSettingsPage />
+            </PlatformAdminRouteGuard>
           }
         />
         <Route path="/login" element={<Navigate to="/" replace />} />

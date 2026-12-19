@@ -10,13 +10,12 @@ from semantic_layer.domain.ir import build_domain_ir
 from semantic_layer.domain.yaml_schema import DomainBundle
 
 
-def _ir(*, allowed_tenants=(), policies=()):
+def _ir(*, tenant_id: str | None = None, policies=()):
     bundle = DomainBundle.model_validate(
         {
             "version": "1",
             "domain": "d",
             "datasource": "db",
-            "allowed_tenants": list(allowed_tenants),
             "entities": [
                 {
                     "name": "orders", "primary_key": "id", "physical_source": {"table": "orders"},
@@ -33,7 +32,7 @@ def _ir(*, allowed_tenants=(), policies=()):
             ],
         }
     )
-    return build_domain_ir(bundle)
+    return build_domain_ir(bundle, tenant_id=tenant_id)
 
 
 def _plan(ir):
@@ -55,8 +54,8 @@ def test_injects_root_and_join_policies_as_bound_predicates():
     assert "T1" not in sql
 
 
-def test_allowed_tenants_requires_context_even_without_touched_rls_entities():
-    ir = _ir(allowed_tenants=("Tenant-A",))
+def test_tenant_id_requires_context_even_without_touched_rls_entities():
+    ir = _ir(tenant_id="Tenant-A")
     with pytest.raises(DSLValidationError) as exc:
         RLSInjector().inject(
             grain_plans=[], domain_ir=ir, bind_ctx=BindContext(), caller_context=None
@@ -64,8 +63,8 @@ def test_allowed_tenants_requires_context_even_without_touched_rls_entities():
     assert exc.value.error.error_code == "RLS_CONTEXT_MISSING"
 
 
-def test_allowed_tenants_rejects_empty_tenant_id():
-    ir = _ir(allowed_tenants=("Tenant-A",))
+def test_tenant_id_rejects_empty_tenant_id():
+    ir = _ir(tenant_id="Tenant-A")
     with pytest.raises(DSLValidationError) as exc:
         RLSInjector().inject(
             grain_plans=[], domain_ir=ir, bind_ctx=BindContext(), caller_context={"tenant_id": ""}
@@ -139,8 +138,8 @@ def test_copy_isolates_join_plan_and_leaves():
     assert output.leaf_metrics is not original.leaf_metrics
 
 
-def test_allowed_tenants_rejects_mismatched_case():
-    ir = _ir(allowed_tenants=("Tenant-A",))
+def test_domain_tenant_rejects_mismatched_case():
+    ir = _ir(tenant_id="Tenant-A")
     with pytest.raises(DSLValidationError) as exc:
         RLSInjector().inject(grain_plans=[], domain_ir=ir, bind_ctx=BindContext(), caller_context={"tenant_id": "tenant-a"})
     assert exc.value.error.error_code == "TENANT_FORBIDDEN"

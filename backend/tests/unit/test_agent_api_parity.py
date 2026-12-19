@@ -223,7 +223,6 @@ def _restricted_bundle() -> DomainBundle:
         domain="restricted_hr",
         display_name="Restricted HR",
         datasource="warehouse_pg",
-        allowed_tenants=["tenant-other"],
         entities=[
             EntityDef(
                 name="employee",
@@ -249,18 +248,20 @@ async def _build_service(
     adapter: AsyncSQLAdapter | None = None,
     rate_limiter: InMemoryRateLimiter | None = None,
 ) -> AgentToolService:
-    sales_ir = build_domain_ir(_sales_bundle())
-    restricted_ir = build_domain_ir(_restricted_bundle())
+    sales_ir = build_domain_ir(_sales_bundle(), tenant_id="tenant-a")
+    restricted_ir = build_domain_ir(_restricted_bundle(), tenant_id="tenant-other")
     snaps = {
         "sales": DomainSnapshot(
             domain="sales",
             version_id="00000000-0000-0000-0000-000000000001",
             compiled_ir=sales_ir.to_dict(),
+            tenant_id="tenant-a",
         ),
         "restricted_hr": DomainSnapshot(
             domain="restricted_hr",
             version_id="00000000-0000-0000-0000-000000000002",
             compiled_ir=restricted_ir.to_dict(),
+            tenant_id="tenant-other",
         ),
     }
     ir_cache = DomainIRCache(store=_FakeDomainStore(snaps), listen_dsn=None)

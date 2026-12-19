@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import time
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -16,6 +17,7 @@ from semantic_layer.auth.admin import (
     assert_tenant_access,
     is_platform_admin,
     require_admin_caller,
+    require_platform_admin_caller,
 )
 from semantic_layer.auth.context import CallerContext, require_caller_context
 from semantic_layer.config import Settings
@@ -26,6 +28,7 @@ from semantic_layer.execution.pool_manager import (
     DatasourceNotFoundError,
     test_datasource_connection,
 )
+from semantic_layer.retrieval.embeddings import EmbeddingClient, EmbeddingError
 from semantic_layer.service.agent_service import AuditStatus
 from semantic_layer.storage.admin_audit import AdminAuditPage, AdminAuditStore
 from semantic_layer.storage.audit import AuditQueryFilter, AuditQueryPage
@@ -44,6 +47,14 @@ from semantic_layer.storage.publisher import (
     PublishDatasourceNotFoundError,
     PublishResult,
     PublishValidationError,
+)
+from semantic_layer.storage.system_settings import (
+    SYSTEM_SETTINGS_AUDIT_ACTION,
+    SYSTEM_SETTINGS_TARGET,
+    SystemSettingsError,
+    SystemSettingsSnapshot,
+    SystemSettingsStore,
+    apply_runtime_settings,
 )
 from semantic_layer.storage.user_management import (
     DuplicateUsernameError,
@@ -995,5 +1006,185 @@ async def list_user_admin_audit(
     page = await _admin_audit_store(request).query(
         caller_tenant_id=caller.tenant_id, platform_admin=platform,
         target_user_id=user_id, limit=limit, offset=offset,
+    )
+    return page if isinstance(page, AdminAuditPage) else AdminAuditPage.model_validate(page)
+
+
+class SystemSettingsUpdateRequest(BaseModel):
+    """Payload for updating global system settings overrides."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: int = Field(ge=1)
+    updates: dict[str, Any] = Field(default_factory=dict)
+    reset_keys: list[str] = Field(default_factory=list)
+    secret_updates: dict[str, str | None] = Field(default_factory=dict)
+    reason: str = Field(min_length=10, max_length=500)
+
+
+class EmbeddingTestRequest(BaseModel):
+    """Optional overrides to test live embedding connectivity before saving."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    embed_base_url: str | None = None
+    embed_model: str | None = None
+    embed_dim: int | None = Field(default=None, ge=64, le=4096)
+    embed_timeout_ms: int | None = Field(default=None, ge=50)
+    embed_api_key: str | None = None
+    clear_api_key: bool = False
+
+
+class EmbeddingTestResponse(BaseModel):
+    """Connectivity probe result for the configured OpenAI-compatible embedding API."""
+
+    model_config = ConfigDict(frozen=True)
+
+    ok: bool
+    latency_ms: float
+    dimension: int | None = None
+    error: str | None = None
+    error_reason: str | None = None
+
+
+def _system_settings_store(request: Request) -> SystemSettingsStore:
+    store = getattr(request.app.state, "system_settings_store", None)
+    if store is not None:
+        return store
+    cipher = getattr(request.app.state, "cipher", None)
+    meta_db = getattr(request.app.state, "meta_db", None)
+    if cipher is not None and meta_db is not None:
+        return SystemSettingsStore(meta_db, cipher)
+    return _require_service(request, "system_settings_store", "System settings store")
+
+
+def _env_and_boot_settings(request: Request) -> tuple[Settings, Settings]:
+    active_settings: Settings = _require_service(request, "settings", "Settings")
+    env_settings = getattr(request.app.state, "env_settings", None)
+    boot_settings = getattr(request.app.state, "boot_settings", None)
+    return (
+        env_settings if isinstance(env_settings, Settings) else active_settings,
+        boot_settings if isinstance(boot_settings, Settings) else active_settings,
+    )
+
+
+@router.get("/system-settings", response_model=SystemSettingsSnapshot)
+async def get_system_settings(
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_platform_admin_caller)],
+) -> SystemSettingsSnapshot:
+    """Inspect all platform configuration settings, env defaults, and pending restarts."""
+    env_settings, boot_settings = _env_and_boot_settings(request)
+    store = _system_settings_store(request)
+    return await store.get_snapshot(
+        env_settings=env_settings,
+        boot_settings=boot_settings,
+    )
+
+
+@router.put("/system-settings", response_model=SystemSettingsSnapshot)
+async def update_system_settings(
+    payload: SystemSettingsUpdateRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_platform_admin_caller)],
+) -> SystemSettingsSnapshot:
+    """Update platform configuration overrides, audit diff, and hot-apply runtime settings."""
+    env_settings, boot_settings = _env_and_boot_settings(request)
+    store = _system_settings_store(request)
+    try:
+        snapshot, effective_settings = await store.update(
+            expected_version=payload.version,
+            updates=payload.updates,
+            reset_keys=payload.reset_keys,
+            secret_updates=payload.secret_updates,
+            reason=payload.reason,
+            caller=caller,
+            env_settings=env_settings,
+            boot_settings=boot_settings,
+        )
+    except SystemSettingsError as exc:
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail={
+                "error_code": exc.error_code,
+                "message": str(exc),
+                "details": exc.details,
+            },
+        ) from exc
+
+    apply_runtime_settings(request.app.state, effective_settings)
+    return snapshot
+
+
+@router.post("/system-settings/test-embedding", response_model=EmbeddingTestResponse)
+async def test_embedding_connection(
+    payload: EmbeddingTestRequest,
+    request: Request,
+    _caller: Annotated[CallerContext, Depends(require_platform_admin_caller)],
+) -> EmbeddingTestResponse:
+    """Probe the OpenAI-compatible /embeddings endpoint with active or candidate settings."""
+    active_settings: Settings = _require_service(request, "settings", "Settings")
+    base_url = (payload.embed_base_url or active_settings.embed_base_url).strip()
+    model = (payload.embed_model or active_settings.embed_model).strip()
+    expected_dim = payload.embed_dim or active_settings.embed_dim
+    timeout_ms = payload.embed_timeout_ms or active_settings.embed_timeout_ms
+    if payload.clear_api_key:
+        api_key: str | None = None
+    elif payload.embed_api_key is not None and payload.embed_api_key.strip():
+        api_key = payload.embed_api_key.strip()
+    elif active_settings.embed_api_key is not None:
+        api_key = active_settings.embed_api_key.get_secret_value()
+    else:
+        api_key = None
+
+    if not base_url.lower().startswith(("http://", "https://")):
+        return EmbeddingTestResponse(
+            ok=False,
+            latency_ms=0.0,
+            error="embed_base_url must start with http:// or https://",
+            error_reason="invalid_url",
+        )
+
+    start = time.perf_counter()
+    try:
+        client = EmbeddingClient(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            expected_dim=expected_dim,
+            timeout_ms=timeout_ms,
+        )
+        vectors = await client.embed_documents(["semantic-layer connectivity probe"])
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        return EmbeddingTestResponse(
+            ok=True,
+            latency_ms=latency_ms,
+            dimension=len(vectors[0]) if vectors else expected_dim,
+        )
+    except (EmbeddingError, ValueError) as exc:
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        return EmbeddingTestResponse(
+            ok=False,
+            latency_ms=latency_ms,
+            error=str(exc),
+            error_reason=getattr(exc, "reason", "invalid_configuration"),
+        )
+
+
+@router.get("/system-settings/audit-events", response_model=AdminAuditPage)
+async def list_system_settings_audit_events(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_platform_admin_caller)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AdminAuditPage:
+    """List immutable system settings change history."""
+    page = await _admin_audit_store(request).query(
+        caller_tenant_id=caller.tenant_id,
+        platform_admin=True,
+        target_username=SYSTEM_SETTINGS_TARGET,
+        action=SYSTEM_SETTINGS_AUDIT_ACTION,
+        limit=limit,
+        offset=offset,
     )
     return page if isinstance(page, AdminAuditPage) else AdminAuditPage.model_validate(page)

@@ -43,6 +43,23 @@ async def require_admin_caller(
     return caller
 
 
+async def require_platform_admin_caller(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+) -> CallerContext:
+    """Require a configured platform_admin role on the authenticated caller."""
+    settings = resolve_app_settings(request)
+    if not is_platform_admin(caller, settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "PLATFORM_ADMIN_REQUIRED",
+                "message": "Platform administrator role required",
+            },
+        )
+    return caller
+
+
 def assert_tenant_access(
     caller: CallerContext,
     resource_tenant_id: str | None,
@@ -68,5 +85,6 @@ __all__ = [
     "is_admin",
     "is_platform_admin",
     "require_admin_caller",
+    "require_platform_admin_caller",
     "resolve_app_settings",
 ]

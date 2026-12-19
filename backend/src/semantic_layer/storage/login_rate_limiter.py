@@ -30,6 +30,13 @@ class PostgresLoginRateLimiter:
     def _bucket_key(self, key: str) -> str:
         return hmac.new(self._key, key.encode("utf-8"), hashlib.sha256).hexdigest()
 
+    def update_limits(self, *, capacity: int, refill_per_sec: float) -> None:
+        """Update rate limiter capacity and refill rate in place."""
+        if capacity < 1 or refill_per_sec <= 0:
+            raise ValueError("rate limiter capacity and refill rate must be valid")
+        self._capacity = capacity
+        self._refill_per_sec = float(refill_per_sec)
+
     async def consume(self, key: str, *, tokens: int = 1) -> None:
         if tokens < 1:
             raise ValueError("tokens must be >= 1")
