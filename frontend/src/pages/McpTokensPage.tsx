@@ -11,7 +11,10 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
+  adminKeys,
+  queryUserTenants,
   useCreateMcpTokenMutation,
   useMcpTokenOptionsQuery,
   useMcpTokensQuery,
@@ -95,6 +98,24 @@ export function McpTokensPage() {
   const canSelectTenant = optionsQuery.data?.can_select_tenant ?? Boolean(caller?.is_platform_admin);
   const allowedRoles = optionsQuery.data?.allowed_roles ?? ['viewer', 'analyst', 'auditor'];
   const hs256Enabled = optionsQuery.data?.hs256_enabled ?? true;
+  const defaultTenantId = optionsQuery.data?.default_tenant_id ?? caller?.tenant_id ?? '';
+
+  const tenantsQuery = useQuery({
+    queryKey: adminKeys.tenants(),
+    queryFn: queryUserTenants,
+    enabled: canSelectTenant,
+  });
+
+  const tenantOptions = useMemo(() => {
+    const items = new Set<string>();
+    for (const id of tenantsQuery.data?.items ?? []) {
+      const trimmed = id.trim();
+      if (trimmed) items.add(trimmed);
+    }
+    if (defaultTenantId.trim()) items.add(defaultTenantId.trim());
+    if (tenantId.trim()) items.add(tenantId.trim());
+    return Array.from(items).sort();
+  }, [tenantsQuery.data?.items, defaultTenantId, tenantId]);
 
   const tokensQuery = useMcpTokensQuery({
     status: statusFilter,
@@ -304,13 +325,19 @@ export function McpTokensPage() {
             <option value="expired">{t('tokens.filterStatusExpired')}</option>
           </select>
           {canSelectTenant && (
-            <input
-              type="text"
+            <select
+              aria-label={t('tokens.colTenant')}
               value={tenantFilter}
               onChange={(e) => setTenantFilter(e.target.value)}
-              placeholder={t('tokens.filterTenantPlaceholder')}
               className="px-3 py-1.5 rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] text-sm font-mono focus:outline-none focus:border-[var(--sl-accent)]"
-            />
+            >
+              <option value="">{t('users.allTenants')}</option>
+              {tenantOptions.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
           )}
         </div>
         <div className="text-xs font-mono text-[var(--sl-ink-subtle)]">
@@ -470,14 +497,19 @@ export function McpTokensPage() {
                 <label htmlFor="mcp-token-tenant" className="block text-xs font-medium">
                   {t('tokens.fieldTenant')}
                 </label>
-                <input
+                <select
                   id="mcp-token-tenant"
-                  type="text"
                   value={tenantId}
                   onChange={(e) => setTenantId(e.target.value)}
                   disabled={!canSelectTenant}
                   className="w-full px-3 py-2 rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] disabled:opacity-60 text-sm font-mono focus:outline-none focus:border-[var(--sl-accent)]"
-                />
+                >
+                  {tenantOptions.map((id) => (
+                    <option key={id} value={id}>
+                      {id}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="space-y-1.5">

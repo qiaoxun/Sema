@@ -186,4 +186,59 @@ describe('McpTokensPage', () => {
     renderConsole(['/tokens']);
     expect(await screen.findByText('Administrator Access Required')).toBeInTheDocument();
   });
+
+  it('renders a tenant selector for platform admins in the filter bar and create modal', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/me')) {
+        return jsonResponse({ ...ADMIN_CALLER, tenant_id: 'default', is_platform_admin: true });
+      }
+      if (url.endsWith('/api/v1/admin/mcp-tokens/options')) {
+        return jsonResponse({
+          allowed_roles: ['viewer', 'analyst', 'admin', 'platform_admin'],
+          default_tenant_id: 'default',
+          can_select_tenant: true,
+          hs256_enabled: true,
+        });
+      }
+      if (url.endsWith('/api/v1/admin/users/tenants')) {
+        return jsonResponse({ items: ['default', 'tenant_a', 'tenant_b'] });
+      }
+      if (url.includes('/api/v1/admin/mcp-tokens') && (!init?.method || init.method === 'GET')) {
+        return jsonResponse({ items: [EXISTING_TOKEN], total: 1, limit: 100, offset: 0 });
+      }
+      if (url.endsWith('/api/v1/admin/mcp-tokens') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        expect(body.tenant_id).toBe('tenant_b');
+        return jsonResponse(
+          {
+            token: 'eyJhbGciOiJIUzI1NiJ9.payload.sigtenantb',
+            record: { ...EXISTING_TOKEN, tenant_id: 'tenant_b' },
+          },
+          201,
+        );
+      }
+      return jsonResponse({ detail: `Unexpected ${url}` }, 404);
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    renderConsole(['/tokens']);
+    expect(await screen.findByText('BI Assistant')).toBeInTheDocument();
+
+    const filterSelect = await screen.findByRole('combobox', { name: 'Tenant' });
+    await waitFor(() => {
+      expect(within(filterSelect).getByRole('option', { name: 'tenant_b' })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Generate MCP Token' }));
+    const tenantSelect = screen.getByLabelText('Tenant ID');
+    expect(tenantSelect.tagName).toBe('SELECT');
+    await user.selectOptions(tenantSelect, 'tenant_b');
+    await user.type(screen.getByLabelText('Token Name'), 'Tenant B Bot');
+    await user.type(screen.getByLabelText('Subject (sub)'), 'agent-b');
+    await user.click(screen.getByRole('button', { name: 'Generate Token' }));
+
+    expect(await screen.findByText('Token Created — Copy It Now')).toBeInTheDocument();
+  });
 });
