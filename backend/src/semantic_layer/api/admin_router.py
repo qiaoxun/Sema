@@ -4,7 +4,7 @@ import csv
 import io
 import json
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -19,7 +19,12 @@ from semantic_layer.auth.admin import (
     require_admin_caller,
     require_platform_admin_caller,
 )
-from semantic_layer.auth.context import CallerContext, require_caller_context
+from semantic_layer.auth.context import (
+    AuthError,
+    CallerContext,
+    issue_access_token,
+    require_caller_context,
+)
 from semantic_layer.config import Settings
 from semantic_layer.execution.drivers._common import maybe_await
 from semantic_layer.execution.executor import ReadOnlyViolation
@@ -38,6 +43,20 @@ from semantic_layer.storage.datasources import (
     DatasourcePublic,
     DatasourceRecord,
     DatasourceUpdateInput,
+)
+from semantic_layer.storage.mcp_tokens import (
+    MCP_TOKEN_EXPIRY_TTL_SEC,
+    McpTokenAlreadyRevokedError,
+    McpTokenExpiryPreset,
+    McpTokenForbiddenError,
+    McpTokenNotFoundError,
+    McpTokenPage,
+    McpTokenPublic,
+    McpTokenStore,
+    build_token_hint,
+    normalize_roles,
+    normalize_subject,
+    normalize_token_name,
 )
 from semantic_layer.storage.publisher import (
     DomainNotFoundError,
@@ -62,6 +81,10 @@ from semantic_layer.storage.user_management import (
     UserManagementStore,
     UserNotFoundError,
     UserVersionConflictError,
+)
+from semantic_layer.storage.user_validation import (
+    normalize_org_scopes,
+    normalize_tenant_id,
 )
 from semantic_layer.storage.users import UserPublic
 
@@ -1188,3 +1211,252 @@ async def list_system_settings_audit_events(
         offset=offset,
     )
     return page if isinstance(page, AdminAuditPage) else AdminAuditPage.model_validate(page)
+
+
+# ---------------------------------------------------------------------------
+# Revocable, agent-scoped MCP JWT tokens
+# ---------------------------------------------------------------------------
+
+
+class McpTokenCreateRequest(BaseModel):
+    """Request payload for minting a revocable, agent-scoped MCP JWT token."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=100)
+    subject: str = Field(min_length=1, max_length=128)
+    tenant_id: str | None = None
+    roles: list[str] = Field(default_factory=list, max_length=32)
+    org_scopes: list[str] = Field(default_factory=list, max_length=100)
+    expires_in: McpTokenExpiryPreset = "30d"
+
+
+class McpTokenCreateResponse(BaseModel):
+    """One-time response containing the newly minted raw JWT and its stored metadata."""
+
+    model_config = ConfigDict(frozen=True)
+
+    token: str
+    record: McpTokenPublic
+
+
+class McpTokenOptionsResponse(BaseModel):
+    """Role/tenant constraints and signing readiness for the MCP token creation form."""
+
+    model_config = ConfigDict(frozen=True)
+
+    allowed_roles: list[str]
+    default_tenant_id: str
+    can_select_tenant: bool
+    hs256_enabled: bool
+
+
+def _mcp_token_store(request: Request) -> McpTokenStore:
+    return _require_service(request, "mcp_token_store", "MCP token store")
+
+
+def _allowed_mcp_token_roles(settings: Settings, *, platform: bool) -> list[str]:
+    if platform:
+        roles = [
+            *settings.tenant_delegable_roles,
+            *settings.admin_roles,
+            *settings.platform_admin_roles,
+        ]
+    else:
+        protected = set(settings.protected_user_roles)
+        roles = [role for role in settings.tenant_delegable_roles if role not in protected]
+    seen: list[str] = []
+    for role in roles:
+        cleaned = role.strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return seen
+
+
+@router.get("/mcp-tokens/options", response_model=McpTokenOptionsResponse)
+async def get_mcp_token_options(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> McpTokenOptionsResponse:
+    """Return allowed roles, tenant selection rights, and HS256 signing readiness."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    hs256_enabled = bool(
+        settings.jwt_secret is not None
+        and settings.jwt_secret.get_secret_value().strip()
+        and "HS256" in settings.jwt_algorithms
+    )
+    return McpTokenOptionsResponse(
+        allowed_roles=_allowed_mcp_token_roles(settings, platform=platform),
+        default_tenant_id=caller.tenant_id,
+        can_select_tenant=platform,
+        hs256_enabled=hs256_enabled,
+    )
+
+
+@router.get("/mcp-tokens", response_model=McpTokenPage)
+async def list_mcp_tokens(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+    tenant_id: str | None = None,
+    token_status: Annotated[
+        Literal["all", "active", "revoked", "expired"],
+        Query(alias="status"),
+    ] = "all",
+    search: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> McpTokenPage:
+    """List revocable MCP token metadata with tenant isolation."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    try:
+        return await _mcp_token_store(request).list_tokens(
+            caller_tenant_id=caller.tenant_id,
+            platform_admin=platform,
+            tenant_id=tenant_id,
+            status=token_status,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+    except McpTokenForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "TENANT_FORBIDDEN", "message": str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error_code": "INVALID_REQUEST", "message": str(exc)},
+        ) from exc
+
+
+@router.post(
+    "/mcp-tokens",
+    response_model=McpTokenCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_mcp_token(
+    payload: McpTokenCreateRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> McpTokenCreateResponse:
+    """Mint a revocable, agent-scoped MCP JWT token and return it once."""
+    from uuid import uuid4
+
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+
+    try:
+        clean_name = normalize_token_name(payload.name)
+        clean_subject = normalize_subject(payload.subject)
+        clean_roles = normalize_roles(payload.roles)
+        clean_scopes = normalize_org_scopes(payload.org_scopes)
+        requested_tenant = (
+            normalize_tenant_id(payload.tenant_id)
+            if payload.tenant_id and payload.tenant_id.strip()
+            else caller.tenant_id
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error_code": "INVALID_REQUEST", "message": str(exc)},
+        ) from exc
+
+    if not platform and requested_tenant != caller.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "TENANT_FORBIDDEN",
+                "message": "Tenant administrators may only issue tokens for their own tenant",
+            },
+        )
+
+    if not platform:
+        delegable = set(settings.tenant_delegable_roles) - set(settings.protected_user_roles)
+        forbidden_roles = [role for role in clean_roles if role not in delegable]
+        if forbidden_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": "ROLE_FORBIDDEN",
+                    "message": f"Role(s) not allowed for tenant administrators: {', '.join(forbidden_roles)}",
+                },
+            )
+
+    token_id = uuid4()
+    now_ts = int(time.time())
+    ttl_sec = MCP_TOKEN_EXPIRY_TTL_SEC[payload.expires_in]
+    expires_at = (
+        None
+        if payload.expires_in == "never"
+        else datetime.fromtimestamp(now_ts + ttl_sec, tz=UTC)
+    )
+
+    try:
+        raw_token, _issued_ttl = issue_access_token(
+            tenant_id=requested_tenant,
+            user_id=clean_subject,
+            roles=clean_roles,
+            org_scopes=clean_scopes,
+            settings=settings,
+            ttl_sec=ttl_sec,
+            now=now_ts,
+            auth_type="mcp_token",
+            token_id=token_id,
+        )
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error_code": "JWT_SIGNING_UNAVAILABLE", "message": exc.detail},
+        ) from exc
+
+    record = await _mcp_token_store(request).create(
+        token_id=token_id,
+        name=clean_name,
+        tenant_id=requested_tenant,
+        subject=clean_subject,
+        roles=clean_roles,
+        org_scopes=clean_scopes,
+        token_prefix=build_token_hint(raw_token),
+        expires_at=expires_at,
+        actor_tenant_id=caller.tenant_id,
+        actor_user_id=caller.user_id,
+        trace_id=caller.trace_id,
+    )
+    return McpTokenCreateResponse(token=raw_token, record=record)
+
+
+@router.post("/mcp-tokens/{token_id}/revoke", response_model=McpTokenPublic)
+async def revoke_mcp_token(
+    token_id: UUID,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> McpTokenPublic:
+    """Soft-revoke an MCP token so subsequent requests fail immediately."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    platform = is_platform_admin(caller, settings)
+    try:
+        return await _mcp_token_store(request).revoke(
+            token_id=token_id,
+            actor_tenant_id=caller.tenant_id,
+            actor_user_id=caller.user_id,
+            platform_admin=platform,
+            trace_id=caller.trace_id,
+        )
+    except McpTokenNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "MCP_TOKEN_NOT_FOUND", "message": str(exc)},
+        ) from exc
+    except McpTokenForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "TENANT_FORBIDDEN", "message": str(exc)},
+        ) from exc
+    except McpTokenAlreadyRevokedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error_code": "MCP_TOKEN_ALREADY_REVOKED", "message": str(exc)},
+        ) from exc

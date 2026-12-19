@@ -6,6 +6,7 @@ import {
   Database,
   FileCode2,
   Globe,
+  KeyRound,
   LogOut,
   Moon,
   ScrollText,
@@ -38,13 +39,14 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/playground', labelKey: 'nav.playground', icon: Terminal, adminOnly: false, code: '03' },
   { to: '/audit', labelKey: 'nav.audit', icon: ScrollText, adminOnly: true, code: '04' },
   { to: '/users', labelKey: 'nav.users', icon: Users, adminOnly: true, code: '05' },
+  { to: '/tokens', labelKey: 'nav.tokens', icon: KeyRound, adminOnly: true, code: '06' },
   {
     to: '/settings',
     labelKey: 'nav.settings',
     icon: SlidersHorizontal,
     adminOnly: true,
     platformAdminOnly: true,
-    code: '06',
+    code: '07',
   },
 ];
 

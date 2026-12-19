@@ -443,6 +443,54 @@ export interface EmbeddingTestResponse {
   error_reason: string | null;
 }
 
+export type McpTokenStatus = 'active' | 'revoked' | 'expired';
+export type McpTokenExpiryPreset = '7d' | '30d' | '90d' | '1y' | 'never';
+
+export interface McpTokenRecord {
+  id: string;
+  name: string;
+  tenant_id: string;
+  subject: string;
+  roles: string[];
+  org_scopes: string[];
+  token_prefix: string;
+  expires_at: string | null;
+  created_by: string;
+  created_at: string;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  last_used_at: string | null;
+  status: McpTokenStatus;
+}
+
+export interface McpTokenPage {
+  items: McpTokenRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface McpTokenCreateInput {
+  name: string;
+  subject: string;
+  tenant_id?: string | null;
+  roles: string[];
+  org_scopes: string[];
+  expires_in: McpTokenExpiryPreset;
+}
+
+export interface McpTokenCreateResponse {
+  token: string;
+  record: McpTokenRecord;
+}
+
+export interface McpTokenOptionsResponse {
+  allowed_roles: string[];
+  default_tenant_id: string;
+  can_select_tenant: boolean;
+  hs256_enabled: boolean;
+}
+
 const TOKEN_STORAGE_KEY = 'sl_bearer_token';
 
 let lastTraceId: string | null = null;

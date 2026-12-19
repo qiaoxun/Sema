@@ -18,6 +18,7 @@ from semantic_layer.auth.context import (
     CallerContext,
     _safe_trace_id,
     caller_context_scope,
+    enforce_mcp_token_scope,
     enforce_password_change_gate,
     extract_caller_context,
     get_current_caller,
@@ -25,6 +26,7 @@ from semantic_layer.auth.context import (
     reset_current_caller,
     set_current_caller,
     validate_local_caller,
+    validate_mcp_token_caller,
 )
 from semantic_layer.config import (
     Settings,
@@ -291,11 +293,13 @@ class _AuthContextMiddleware:
         settings: Settings | None,
         caller_context: CallerContext | None = None,
         user_store_provider: Callable[[], Any | None] | None = None,
+        mcp_token_store_provider: Callable[[], Any | None] | None = None,
     ) -> None:
         self.app = app
         self.settings = settings
         self.caller_context = caller_context
         self.user_store_provider = user_store_provider
+        self.mcp_token_store_provider = mcp_token_store_provider
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in {"http", "websocket"}:
@@ -356,7 +360,14 @@ class _AuthContextMiddleware:
                     )
                 else:
                     context = await validate_local_caller(request, context)
+                if self.mcp_token_store_provider is not None:
+                    context = await validate_mcp_token_caller(
+                        request, context, self.mcp_token_store_provider()
+                    )
+                else:
+                    context = await validate_mcp_token_caller(request, context)
                 enforce_password_change_gate(request, context)
+                enforce_mcp_token_scope(request, context, is_mcp_transport=True)
                 auth_span.set_attribute("sl.trace_id", context.trace_id)
             except AuthError as exc:
                 auth_error = exc
@@ -467,6 +478,12 @@ def create_mcp_server(
                     raise ToolError("Local user tokens require validation by the MCP HTTP auth middleware")
                 if caller.must_change_password:
                     raise ToolError("PASSWORD_CHANGE_REQUIRED")
+            elif caller.auth_type == "mcp_token" and (
+                transport_caller is None
+                or transport_caller.auth_type != "mcp_token"
+                or transport_caller.mcp_token_id != caller.mcp_token_id
+            ):
+                raise ToolError("MCP tokens require validation by the MCP HTTP auth middleware")
             service = _resolve_service(caller)
             try:
                 response = await call(service, caller)
@@ -592,6 +609,7 @@ def create_mcp_http_app(
     settings: Settings | None = None,
     caller_context: CallerContext | None = None,
     user_store_provider: Callable[[], Any | None] | None = None,
+    mcp_token_store_provider: Callable[[], Any | None] | None = None,
 ) -> Starlette:
     """Build Streamable HTTP and bind request or pinned caller context."""
     # FastMCP reads these settings while constructing the transport app. Apply
@@ -601,7 +619,7 @@ def create_mcp_http_app(
     mcp.settings.stateless_http = stateless_http
     app = mcp.streamable_http_app()
     authenticated_app = _AuthContextMiddleware(
-        app, settings, caller_context, user_store_provider
+        app, settings, caller_context, user_store_provider, mcp_token_store_provider
     )
     return _McpBoundaryMiddleware(
         SqlRedactionMiddleware(authenticated_app, settings=settings, mcp_only=True)

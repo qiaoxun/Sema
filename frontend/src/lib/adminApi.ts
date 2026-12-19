@@ -12,6 +12,12 @@ import {
   type ManagedUser,
   type ManagedUserPage,
   type ManagedUsersQuery,
+  type McpTokenCreateInput,
+  type McpTokenCreateResponse,
+  type McpTokenOptionsResponse,
+  type McpTokenPage,
+  type McpTokenRecord,
+  type McpTokenStatus,
   type ConnectionTestResponse,
   type DatasourcePublic,
   type DialectName,
@@ -164,7 +170,17 @@ export const adminKeys = {
   systemSettings: () => ['admin', 'systemSettings'] as const,
   systemSettingsAudit: (limit = 25, offset = 0) =>
     ['admin', 'systemSettings', 'audit', limit, offset] as const,
+  mcpTokens: (params: McpTokensQuery = {}) => ['admin', 'mcpTokens', params] as const,
+  mcpTokenOptions: () => ['admin', 'mcpTokens', 'options'] as const,
 };
+
+export interface McpTokensQuery {
+  tenant_id?: string;
+  status?: 'all' | McpTokenStatus;
+  search?: string;
+  limit?: number;
+  offset?: number;
+}
 
 // ---------------------------------------------------------------------------
 // Raw fetch functions
@@ -595,5 +611,91 @@ export function useSystemSettingsAuditQuery(
     queryKey: adminKeys.systemSettingsAudit(limit, offset),
     queryFn: () => querySystemSettingsAudit(limit, offset),
     ...options,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Revocable MCP JWT Tokens
+// ---------------------------------------------------------------------------
+
+export function getMcpTokenOptions(): Promise<McpTokenOptionsResponse> {
+  return apiFetch<McpTokenOptionsResponse>('/api/v1/admin/mcp-tokens/options');
+}
+
+export function listMcpTokens(params: McpTokensQuery = {}): Promise<McpTokenPage> {
+  const qs = new URLSearchParams();
+  if (params.tenant_id?.trim()) qs.set('tenant_id', params.tenant_id.trim());
+  if (params.status && params.status !== 'all') qs.set('status', params.status);
+  if (params.search?.trim()) qs.set('search', params.search.trim());
+  if (typeof params.limit === 'number') qs.set('limit', String(params.limit));
+  if (typeof params.offset === 'number') qs.set('offset', String(params.offset));
+  const query = qs.toString();
+  return apiFetch<McpTokenPage>(`/api/v1/admin/mcp-tokens${query ? `?${query}` : ''}`);
+}
+
+export function createMcpToken(payload: McpTokenCreateInput): Promise<McpTokenCreateResponse> {
+  return apiFetch<McpTokenCreateResponse>('/api/v1/admin/mcp-tokens', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function revokeMcpToken(tokenId: string): Promise<McpTokenRecord> {
+  return apiFetch<McpTokenRecord>(
+    `/api/v1/admin/mcp-tokens/${encodeURIComponent(tokenId)}/revoke`,
+    {
+      method: 'POST',
+    },
+  );
+}
+
+export function useMcpTokenOptionsQuery(
+  options?: Omit<UseQueryOptions<McpTokenOptionsResponse, Error>, 'queryKey' | 'queryFn'>,
+) {
+  return useQuery({
+    queryKey: adminKeys.mcpTokenOptions(),
+    queryFn: getMcpTokenOptions,
+    ...options,
+  });
+}
+
+export function useMcpTokensQuery(
+  params: McpTokensQuery = {},
+  options?: Omit<UseQueryOptions<McpTokenPage, Error>, 'queryKey' | 'queryFn'>,
+) {
+  return useQuery({
+    queryKey: adminKeys.mcpTokens(params),
+    queryFn: () => listMcpTokens(params),
+    ...options,
+  });
+}
+
+export function useCreateMcpTokenMutation(
+  options?: UseMutationOptions<McpTokenCreateResponse, Error, McpTokenCreateInput>,
+) {
+  const queryClient = useQueryClient();
+  const userOnSuccess = options?.onSuccess;
+  return useMutation({
+    ...options,
+    mutationFn: createMcpToken,
+    onSuccess: async (...args) => {
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'mcpTokens'] });
+      await userOnSuccess?.(...args);
+    },
+  });
+}
+
+export function useRevokeMcpTokenMutation(
+  options?: UseMutationOptions<McpTokenRecord, Error, string>,
+) {
+  const queryClient = useQueryClient();
+  const userOnSuccess = options?.onSuccess;
+  return useMutation({
+    ...options,
+    mutationFn: revokeMcpToken,
+    onSuccess: async (...args) => {
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'mcpTokens'] });
+      await userOnSuccess?.(...args);
+    },
   });
 }

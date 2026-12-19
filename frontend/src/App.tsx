@@ -7,6 +7,7 @@ import { useI18n } from './lib/i18n';
 import { AuditLogsPage } from './pages/AuditLogsPage';
 import { DataSourcesPage } from './pages/DataSourcesPage';
 import { LoginPage } from './pages/LoginPage';
+import { McpTokensPage } from './pages/McpTokensPage';
 import { ModelsStudioPage } from './pages/ModelsStudioPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PlaygroundPage } from './pages/PlaygroundPage';
@@ -137,6 +138,14 @@ export function App() {
           element={
             <AdminRouteGuard>
               <UsersPage />
+            </AdminRouteGuard>
+          }
+        />
+        <Route
+          path="/tokens"
+          element={
+            <AdminRouteGuard>
+              <McpTokensPage />
             </AdminRouteGuard>
           }
         />

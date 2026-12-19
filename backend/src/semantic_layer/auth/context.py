@@ -49,6 +49,7 @@ class CallerContext(BaseModel):
     local_user_id: UUID | None = None
     auth_version: int | None = None
     must_change_password: bool = False
+    mcp_token_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +156,10 @@ def _claims_to_context(
     local_user_id: UUID | None = None
     auth_version: int | None = None
     must_change_password = False
+    mcp_token_id: UUID | None = None
+    resolved_auth_type: str | None = None
     if auth_type == "local":
+        resolved_auth_type = "local"
         raw_user_id = claims.get("user_uuid")
         raw_auth_version = claims.get("auth_version")
         try:
@@ -166,16 +170,24 @@ def _claims_to_context(
             raise AuthError("Invalid local user token")
         auth_version = raw_auth_version
         must_change_password = claims.get("must_change_password") is True
+    elif auth_type == "mcp_token":
+        resolved_auth_type = "mcp_token"
+        raw_jti = claims.get("jti")
+        try:
+            mcp_token_id = UUID(str(raw_jti))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise AuthError("Invalid MCP token") from exc
     return CallerContext(
         tenant_id=tenant_id,
         user_id=user_id,
         roles=roles,
         org_scopes=_strings("org_scopes"),
         trace_id=_safe_trace_id(incoming_trace_id or claims.get("trace_id")),
-        auth_type="local" if auth_type == "local" else None,
+        auth_type=resolved_auth_type,
         local_user_id=local_user_id,
         auth_version=auth_version,
         must_change_password=must_change_password,
+        mcp_token_id=mcp_token_id,
         **derive_capabilities(roles, settings),
     )
 
@@ -227,6 +239,8 @@ def issue_access_token(
     local_user_id: UUID | None = None,
     auth_version: int | None = None,
     must_change_password: bool = False,
+    auth_type: str | None = None,
+    token_id: UUID | None = None,
 ) -> tuple[str, int]:
     """Mint a signed HS256 JWT carrying tenant, user, and RBAC/scope claims."""
     secret = settings.jwt_secret.get_secret_value() if settings.jwt_secret else None
@@ -255,6 +269,8 @@ def issue_access_token(
         claims["iss"] = settings.jwt_issuer
     if settings.jwt_audience is not None:
         claims["aud"] = settings.jwt_audience
+    if local_user_id is not None and auth_type == "mcp_token":
+        raise ValueError("token cannot be both a local user JWT and an MCP token")
     if local_user_id is not None:
         if auth_version is None or auth_version < 0:
             raise ValueError("local JWT requires a non-negative auth_version")
@@ -264,6 +280,15 @@ def issue_access_token(
                 "user_uuid": str(local_user_id),
                 "auth_version": auth_version,
                 "must_change_password": must_change_password,
+            }
+        )
+    elif auth_type == "mcp_token":
+        if token_id is None:
+            raise ValueError("MCP token JWT requires a token_id (jti)")
+        claims.update(
+            {
+                "auth_type": "mcp_token",
+                "jti": str(token_id),
             }
         )
     token = jwt.encode(claims, secret, algorithm="HS256")
@@ -411,6 +436,73 @@ def enforce_password_change_gate(request: Request, context: CallerContext) -> No
     )
 
 
+async def validate_mcp_token_caller(
+    request: Request,
+    context: CallerContext,
+    mcp_token_store: Any | None = None,
+) -> CallerContext:
+    """Validate revocable MCP token state against PostgreSQL on every request."""
+    if context.auth_type != "mcp_token":
+        return context
+    app_state = getattr(request.app, "state", None)
+    token_store = mcp_token_store or getattr(app_state, "mcp_token_store", None)
+    if token_store is None or context.mcp_token_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error_code": "AUTH_STORE_UNAVAILABLE", "message": "MCP token authentication is unavailable"},
+        )
+    try:
+        record = await token_store.get_by_id(context.mcp_token_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error_code": "AUTH_STORE_UNAVAILABLE", "message": "MCP token authentication is unavailable"},
+        ) from exc
+    if (
+        record is None
+        or record.revoked_at is not None
+        or record.status != "active"
+        or record.tenant_id != context.tenant_id
+        or record.subject != context.user_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"error_code": "MCP_TOKEN_REVOKED", "message": "MCP token is revoked, expired, or invalid"},
+        )
+    touch = getattr(token_store, "touch_last_used", None)
+    if callable(touch):
+        try:
+            await touch(context.mcp_token_id)
+        except Exception as exc:  # noqa: BLE001 — last_used_at tracking must never break agent requests
+            import logging
+
+            logging.getLogger(__name__).debug("mcp_token_touch_failed: %s", type(exc).__name__)
+    return context
+
+
+def enforce_mcp_token_scope(
+    request: Request,
+    context: CallerContext,
+    *,
+    is_mcp_transport: bool = False,
+) -> None:
+    """Restrict agent-scoped MCP tokens to /mcp, /api/v1/agent/*, and /api/v1/auth/me."""
+    if context.auth_type != "mcp_token":
+        return
+    if is_mcp_transport:
+        return
+    path = request.url.path
+    if path in {"/api/v1/auth/me", "/mcp"} or path.startswith(("/mcp/", "/api/v1/agent/")):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "error_code": "MCP_TOKEN_SCOPE_FORBIDDEN",
+            "message": "MCP tokens are restricted to /mcp, /api/v1/agent/*, and /api/v1/auth/me",
+        },
+    )
+
+
 async def require_caller_context(request: Request) -> AsyncIterator[CallerContext]:
     """Bind the verified request caller for the dependency's request lifetime."""
     app_state = getattr(request.app, "state", None)
@@ -435,7 +527,9 @@ async def require_caller_context(request: Request) -> AsyncIterator[CallerContex
         auth_span.set_attribute("sl.trace_id", context.trace_id)
 
     context = await validate_local_caller(request, context)
+    context = await validate_mcp_token_caller(request, context)
     enforce_password_change_gate(request, context)
+    enforce_mcp_token_scope(request, context)
     request.state.sl_trace_id = context.trace_id
     token = set_current_caller(context)
     try:

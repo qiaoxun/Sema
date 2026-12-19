@@ -48,6 +48,7 @@ from semantic_layer.storage.db import MetadataDB
 from semantic_layer.storage.enum_store import PostgresEnumSampleStore
 from semantic_layer.storage.ir_cache import DomainIRCache, PostgresPublishedDomainStore
 from semantic_layer.storage.login_rate_limiter import PostgresLoginRateLimiter
+from semantic_layer.storage.mcp_tokens import McpTokenStore
 from semantic_layer.storage.migrations import MigrationRunner
 from semantic_layer.storage.publisher import ModelPublisher
 from semantic_layer.storage.system_settings import (
@@ -196,6 +197,9 @@ def create_app(
         user_store_provider=lambda: (
             getattr(app_holder[0].state, "user_store", None) if app_holder else None
         ),
+        mcp_token_store_provider=lambda: (
+            getattr(app_holder[0].state, "mcp_token_store", None) if app_holder else None
+        ),
     )
     mcp_proxy = _SwappableMcpProxy(initial_mcp_app)
 
@@ -267,6 +271,9 @@ def create_app(
                     user_store_provider=lambda: getattr(
                         app_instance.state, "user_store", None
                     ),
+                    mcp_token_store_provider=lambda: getattr(
+                        app_instance.state, "mcp_token_store", None
+                    ),
                 )
                 mcp_proxy.app = rebuilt_mcp_app
                 app_instance.state.mcp_app = rebuilt_mcp_app
@@ -318,6 +325,7 @@ def create_app(
             )
             user_management_store = UserManagementStore(meta_db)
             user_store = PostgresUserStore(meta_db)
+            mcp_token_store = McpTokenStore(meta_db)
             login_rate_limiter = PostgresLoginRateLimiter(
                 meta_db,
                 capacity=active_settings.login_rate_limit_max_attempts,
@@ -367,6 +375,7 @@ def create_app(
             app_instance.state.admin_audit_store = admin_audit_store
             app_instance.state.user_management_store = user_management_store
             app_instance.state.user_store = user_store
+            app_instance.state.mcp_token_store = mcp_token_store
             app_instance.state.login_rate_limiter = login_rate_limiter
             app_instance.state.ir_cache = ir_cache
             app_instance.state.compute_executor = compute_executor
