@@ -19,6 +19,7 @@ from semantic_layer.compiler.expr_compiler import (
     MetricCompilationPlan,
 )
 from semantic_layer.compiler.join_planner import JoinPathPlanner
+from semantic_layer.compiler.partition_context import PartitionConstraintContext
 from semantic_layer.compiler.partition_guard import PartitionGuard
 from semantic_layer.compiler.rls_injector import RLSInjector
 from semantic_layer.compiler.time_compiler import (
@@ -35,7 +36,6 @@ from semantic_layer.domain.dsl_schema import (
 from semantic_layer.domain.dsl_validator import (
     DSLValidator,
     ResolvedDimensionRef,
-    ValidatedDSL,
     ValidatedFilter,
 )
 from semantic_layer.domain.ir import DomainIR
@@ -51,10 +51,9 @@ class PartitionGuardProtocol(Protocol):
         self,
         *,
         grain_plans: Sequence[GrainSubPlan],
-        validated_dsl: ValidatedDSL,
+        partition_context: PartitionConstraintContext,
         domain_ir: DomainIR,
         dialect: DialectName,
-        caller_context: Any | None = None,
     ) -> Sequence[GrainSubPlan] | None: ...
 
 
@@ -560,12 +559,15 @@ class CompilerPipeline:
 
         # Stage 4 hook: partition-key guardrails
         if self._partition_guard is not None:
+            partition_context = PartitionConstraintContext.from_validated_dsl(
+                validated,
+                caller_context=caller_context,
+            )
             guarded_plans = self._partition_guard.enforce(
                 grain_plans=grain_plans,
-                validated_dsl=validated,
+                partition_context=partition_context,
                 domain_ir=domain_ir,
                 dialect=dialect,
-                caller_context=caller_context,
             )
             if guarded_plans is not None:
                 grain_plans = list(guarded_plans)

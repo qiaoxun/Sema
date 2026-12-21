@@ -10,6 +10,7 @@ from sqlglot import exp
 
 from semantic_layer.compiler.cte_builder import GrainSubPlan
 from semantic_layer.compiler.dialect import DialectName
+from semantic_layer.compiler.partition_context import PartitionConstraintContext
 from semantic_layer.compiler.time_compiler import (
     TimeInterval,
     build_unwrapped_range_predicates,
@@ -17,7 +18,7 @@ from semantic_layer.compiler.time_compiler import (
     normalize_date_range,
 )
 from semantic_layer.domain.dsl_schema import DSLValidationError, SelfHealingError
-from semantic_layer.domain.dsl_validator import ValidatedDSL, ValidatedFilter
+from semantic_layer.domain.dsl_validator import ValidatedFilter
 from semantic_layer.domain.ir import DomainIR
 
 
@@ -31,14 +32,11 @@ class PartitionGuard:
         self,
         *,
         grain_plans: Sequence[GrainSubPlan],
-        validated_dsl: ValidatedDSL,
+        partition_context: PartitionConstraintContext,
         domain_ir: DomainIR,
         dialect: DialectName,
-        caller_context: Any | None = None,
     ) -> Sequence[GrainSubPlan]:
-        allow_unbounded = bool(
-            getattr(caller_context, "allow_unbounded_partition_scan", False)
-        )
+        allow_unbounded = partition_context.allow_unbounded_partition_scan
         guarded: list[GrainSubPlan] = []
         for plan in grain_plans:
             entity = domain_ir.resolve_entity(plan.entity_key)
@@ -47,7 +45,7 @@ class PartitionGuard:
                 guarded.append(deepcopy(plan))
                 continue
 
-            interval = self._find_interval(plan, partition, validated_dsl, domain_ir)
+            interval = self._find_interval(plan, partition, partition_context, domain_ir)
             if interval is not None and partition.assume_no_future_partitions:
                 interval = self._cap_future(interval, domain_ir)
             if interval is None or self._is_unbounded(interval):
@@ -75,14 +73,20 @@ class PartitionGuard:
                     suggested_fix="Provide a non-empty half-open date range.",
                 )
             requested_days = interval.span_days
-            if requested_days > partition.max_range_days and not allow_unbounded:
+            max_range_days = min(
+                partition.max_range_days,
+                partition_context.max_range_days
+                if partition_context.max_range_days is not None
+                else partition.max_range_days,
+            )
+            if requested_days > max_range_days and not allow_unbounded:
                 self._raise(
                     "PARTITION_RANGE_EXCEEDED",
                     f"Partition range for '{plan.entity_key}' exceeds the configured maximum.",
                     details={
                         "partition_dimension": partition.dimension,
                         "requested_days": requested_days,
-                        "max_range_days": partition.max_range_days,
+                        "max_range_days": max_range_days,
                     },
                     suggested_fix=(
                         f"Reduce the range to {partition.max_range_days} days or request "
@@ -107,7 +111,13 @@ class PartitionGuard:
             )
         return guarded
 
-    def _find_interval(self, plan: GrainSubPlan, partition: Any, validated: ValidatedDSL, domain_ir: DomainIR) -> TimeInterval | None:
+    def _find_interval(
+        self,
+        plan: GrainSubPlan,
+        partition: Any,
+        partition_context: PartitionConstraintContext,
+        domain_ir: DomainIR,
+    ) -> TimeInterval | None:
         if self._has_partition_or(plan, partition.column):
             self._raise(
                 "MISSING_PARTITION_FILTER",
@@ -116,29 +126,30 @@ class PartitionGuard:
                 suggested_fix="Use a conjunctive bounded filter on the partition dimension.",
             )
         candidates: list[TimeInterval] = []
-        time_spec = validated.time_spec
+        time_spec = partition_context.time_ref
+        time_range = partition_context.time_range
         if time_spec is not None and self._equi_joined(plan, time_spec, partition.column):
             if (
                 time_spec.entity_key == plan.entity_key
                 and time_spec.dimension.name == partition.dimension
-                and time_spec.date_range
+                and time_range
             ):
-                candidates.append(self._normalize(time_spec.date_range, domain_ir))
+                candidates.append(self._normalize(time_range, domain_ir))
             elif (
                 time_spec.entity_key == plan.entity_key
                 and partition.derived_from
                 and time_spec.dimension.name == partition.derived_from.dimension
-                and time_spec.date_range
+                and time_range
             ):
-                candidates.append(self._derived(time_spec.date_range, partition, domain_ir))
+                candidates.append(self._derived(time_range, partition, domain_ir))
             elif (
                 time_spec.entity_key != plan.entity_key
                 and self._is_date_dimension(time_spec)
-                and time_spec.date_range
+                and time_range
             ):
-                candidates.append(self._normalize(time_spec.date_range, domain_ir))
+                candidates.append(self._normalize(time_range, domain_ir))
 
-        for flt in validated.where_filters:
+        for flt in partition_context.query_filters:
             ref = flt.dimension_ref
             if ref is None or not self._equi_joined(plan, ref, partition.column):
                 continue

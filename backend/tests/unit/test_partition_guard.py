@@ -9,6 +9,7 @@ from sqlglot import exp
 from semantic_layer.compiler.cte_builder import GrainSubPlan
 from semantic_layer.compiler.dialect import BindContext, render_query
 from semantic_layer.compiler.join_planner import JoinPathPlanner
+from semantic_layer.compiler.partition_context import PartitionConstraintContext
 from semantic_layer.compiler.partition_guard import PartitionGuard
 from semantic_layer.compiler.pipeline import CompilerPipeline
 from semantic_layer.domain.dsl_schema import (
@@ -178,7 +179,9 @@ def test_partition_guard_copies_plan_without_required_partition() -> None:
     )
     validated = DSLValidator.validate(SemanticQueryDSL(metrics=["amount"]), ir)
     output = PartitionGuard().enforce(
-        grain_plans=[original], validated_dsl=validated, domain_ir=ir,
+        grain_plans=[original],
+        partition_context=PartitionConstraintContext.from_validated_dsl(validated),
+        domain_ir=ir,
         dialect="postgresql",
     )[0]
     assert output is not original
@@ -193,8 +196,13 @@ def test_partition_guard_copies_plan_when_unbounded_allowed() -> None:
     )
     validated = DSLValidator.validate(SemanticQueryDSL(metrics=["amount"]), ir)
     output = PartitionGuard().enforce(
-        grain_plans=[original], validated_dsl=validated, domain_ir=ir,
-        dialect="postgresql", caller_context=SimpleNamespace(allow_unbounded_partition_scan=True),
+        grain_plans=[original],
+        partition_context=PartitionConstraintContext.from_validated_dsl(
+            validated,
+            caller_context=SimpleNamespace(allow_unbounded_partition_scan=True),
+        ),
+        domain_ir=ir,
+        dialect="postgresql",
     )[0]
     assert output is not original
     assert output.join_plan is not original.join_plan
@@ -224,7 +232,7 @@ def test_partition_guard_deep_copies_existing_predicates_without_reordering_bind
 
     output = PartitionGuard().enforce(
         grain_plans=[original],
-        validated_dsl=validated,
+        partition_context=PartitionConstraintContext.from_validated_dsl(validated),
         domain_ir=ir,
         dialect="postgresql",
     )[0]
