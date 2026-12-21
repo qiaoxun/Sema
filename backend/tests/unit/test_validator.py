@@ -790,6 +790,36 @@ def test_exploratory_mandatory_filter_requires_known_entity_field() -> None:
     assert any(issue.rule_id == "VAL-013" and "missing" in issue.message for issue in result.errors)
 
 
+
+def test_exploratory_mandatory_filter_cannot_target_a_measure() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "id",
+                    "exploratory": {
+                        "mandatory_filters": [
+                            {"name": "bad", "field": "amount", "operator": "eq", "value": 0}
+                        ]
+                    },
+                    "measures": [{"name": "amount", "column": "amount", "type": "decimal"}],
+                    "dimensions": [{"name": "id", "column": "id", "type": "integer"}],
+                }
+            ],
+        }
+    )
+
+    result = StaticModelValidator().validate(bundle)
+    assert any(
+        issue.rule_id == "VAL-013" and "unknown semantic dimension 'amount'" in issue.message
+        for issue in result.errors
+    )
+
+
 def test_exploratory_mandatory_filter_requires_value_compatible_with_field_type() -> None:
     bundle = DomainBundle.model_validate(
         {

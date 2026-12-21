@@ -516,7 +516,7 @@ def _validate_exploratory_policy(ctx: _ValidationContext) -> None:
     for e_idx, entity in enumerate(ctx.bundle.entities):
         field_types = {
             dimension.name: dimension.type for dimension in entity.dimensions
-        } | {measure.name: measure.type for measure in entity.measures}
+        }
         for f_idx, mandatory_filter in enumerate(entity.exploratory.mandatory_filters):
             path = ("entities", e_idx, "exploratory", "mandatory_filters", f_idx)
             field_type = field_types.get(mandatory_filter.field)
@@ -526,11 +526,11 @@ def _validate_exploratory_policy(ctx: _ValidationContext) -> None:
                     "ERROR",
                     (
                         f"Entity '{entity.name}' mandatory filter '{mandatory_filter.name}' "
-                        f"references unknown semantic field '{mandatory_filter.field}'."
+                        f"references unknown semantic dimension '{mandatory_filter.field}'."
                     ),
                     (*path, "field"),
                     asset_id=entity.name,
-                    remediation="Reference a modeled dimension or measure on the entity.",
+                    remediation="Reference a modeled dimension on the entity.",
                 )
                 continue
             if not _mandatory_filter_value_is_compatible(
