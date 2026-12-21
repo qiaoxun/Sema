@@ -11,6 +11,7 @@ from semantic_layer.auth.context import (
     AuthError,
     CallerContext,
     caller_context_scope,
+    context_from_pinned_identity,
     get_current_caller,
     require_roles,
     reset_current_caller,
@@ -258,3 +259,59 @@ def test_context_scope_restores_request_context_after_pinned_identity() -> None:
         assert get_current_caller() == outer
     finally:
         reset_current_caller(token)
+
+
+def test_exploratory_query_capability_is_derived_from_verified_roles() -> None:
+    config = settings(
+        jwt_secret=JWT_SECRET,
+        hmac_secret=HMAC_SECRET,
+        exploratory_query_roles=("explorer",),
+    )
+    jwt_token = jwt.encode(
+        {
+            "tenant_id": "tenant-1",
+            "sub": "jwt-user",
+            "roles": ["explorer"],
+            "can_execute_exploratory_query": False,
+            "exp": int(time.time()) + 300,
+        },
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+    hmac_context = {
+        "tenant_id": "tenant-1",
+        "sub": "hmac-user",
+        "roles": ["viewer"],
+        "auth_type": "local",
+        "user_uuid": "00000000-0000-0000-0000-000000000001",
+        "auth_version": 1,
+        "can_execute_exploratory_query": True,
+        "exp": time.time() + 300,
+    }
+
+    jwt_caller = verify_jwt_token(jwt_token, config)
+    hmac_caller = verify_hmac_headers(hmac_headers(hmac_context, str(time.time())), config)
+    pinned_caller = context_from_pinned_identity(
+        "tenant-1", "stdio-user", ("explorer",), (), config
+    )
+
+    assert jwt_caller.can_execute_exploratory_query is True
+    assert hmac_caller.can_execute_exploratory_query is False
+    assert pinned_caller.can_execute_exploratory_query is True
+
+
+def test_empty_exploratory_query_roles_grants_no_capability() -> None:
+    config = settings(jwt_secret=JWT_SECRET)
+    token = jwt.encode(
+        {
+            "tenant_id": "tenant-1",
+            "sub": "user-1",
+            "roles": ["explorer"],
+            "can_execute_exploratory_query": True,
+            "exp": int(time.time()) + 300,
+        },
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+
+    assert verify_jwt_token(token, config).can_execute_exploratory_query is False
