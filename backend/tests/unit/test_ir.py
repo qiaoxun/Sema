@@ -321,3 +321,38 @@ def test_domain_ir_strict_rfc8259_json_round_trip() -> None:
     assert math.isinf(restored_m2m[0].weight)
     assert restored.resolve_entity("crm.customer") is not None
     assert restored.resolve_metric("crm.active_customers") is not None
+
+
+def test_domain_ir_carries_exploratory_policy_and_round_trips() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "exploratory_queries": {"enabled": True, "max_limit": 100},
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "order_id",
+                    "exploratory": {
+                        "enabled": True,
+                        "mandatory_filters": [
+                            {"name": "exclude_test", "field": "is_test", "operator": "eq", "value": 0}
+                        ],
+                    },
+                    "measures": [
+                        {"name": "amount", "column": "amount", "type": "decimal", "allow_exploratory": True}
+                    ],
+                    "dimensions": [
+                        {"name": "is_test", "column": "is_test", "type": "integer"}
+                    ],
+                }
+            ],
+        }
+    )
+
+    ir = build_domain_ir(bundle)
+    assert ir.exploratory_queries.enabled is True
+    assert ir.entities["orders"].exploratory.enabled is True
+    assert ir.entities["orders"].measures["amount"].allow_exploratory is True
+    assert DomainIR.from_dict(ir.to_dict()) == ir

@@ -33,6 +33,20 @@ RelationshipCardinality = Literal[
 ]
 JoinType = Literal["left", "inner"]
 MetricType = Literal["atomic", "derived", "composite"]
+FilterOperator = Literal[
+    "eq",
+    "neq",
+    "in",
+    "not_in",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "between",
+    "like",
+    "is_null",
+    "is_not_null",
+]
 
 
 def _has_text(value: str | None) -> bool:
@@ -128,6 +142,37 @@ class RLSPolicy(_StrictYAMLModel):
     bypass_roles: list[str] = Field(default_factory=list)
 
 
+class MandatoryFilterDef(_StrictYAMLModel):
+    """Non-bypassable semantic predicate applied to exploratory queries."""
+
+    name: str = Field(min_length=1)
+    field: str = Field(min_length=1)
+    operator: FilterOperator
+    value: Any = None
+
+
+class EntityExploratoryPolicy(_StrictYAMLModel):
+    """Exploratory-query exposure policy for a single entity."""
+
+    enabled: bool = False
+    mandatory_filters: list[MandatoryFilterDef] = Field(default_factory=list)
+
+
+class ExploratoryQueryPolicy(_StrictYAMLModel):
+    """Domain-wide exploratory-query authorization and request constraints."""
+
+    enabled: bool = False
+    allowed_roles: list[str] = Field(default_factory=list)
+    max_range_days: int | None = Field(default=None, ge=1)
+    max_aggregations: int | None = Field(default=None, ge=1)
+    max_dimensions: int | None = Field(default=None, ge=1)
+    max_filters: int | None = Field(default=None, ge=1)
+    max_aggregation_filters: int | None = Field(default=None, ge=1)
+    max_having: int | None = Field(default=None, ge=1)
+    max_join_depth: int | None = Field(default=None, ge=1)
+    max_limit: int | None = Field(default=None, ge=1)
+
+
 class MeasureDef(_StrictYAMLModel):
     """Aggregatable numeric measure field on an entity."""
 
@@ -135,6 +180,7 @@ class MeasureDef(_StrictYAMLModel):
     column: str = Field(min_length=1)
     type: MeasureDataType
     description: str | None = None
+    allow_exploratory: bool = False
 
 
 class DimensionDef(_StrictYAMLModel):
@@ -176,6 +222,7 @@ class EntityDef(_StrictYAMLModel):
     default_time_dimension: str | None = None
     caveats: list[str] = Field(default_factory=list)
     rls_policies: list[RLSPolicy] = Field(default_factory=list)
+    exploratory: EntityExploratoryPolicy = Field(default_factory=EntityExploratoryPolicy)
     measures: list[MeasureDef] = Field(default_factory=list)
     dimensions: list[DimensionDef] = Field(default_factory=list)
     relationships: list[RelationshipDef] = Field(default_factory=list)
@@ -256,6 +303,9 @@ class DomainBundle(_StrictYAMLModel):
     display_name: str | None = None
     datasource: str = Field(min_length=1)
     timezone: str = "UTC"
+    exploratory_queries: ExploratoryQueryPolicy = Field(
+        default_factory=ExploratoryQueryPolicy
+    )
     imports: list[DomainImport] = Field(default_factory=list)
     entities: list[EntityDef] = Field(default_factory=list)
     metrics: list[MetricDef] = Field(default_factory=list)

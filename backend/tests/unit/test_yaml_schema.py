@@ -350,3 +350,81 @@ def test_datasource_yaml_config_validation() -> None:
                 "password": "secret",
             }
         )
+
+
+def test_exploratory_policy_defaults_preserve_disabled_existing_bundles() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "order_id",
+                    "measures": [
+                        {"name": "amount", "column": "amount", "type": "decimal"}
+                    ],
+                }
+            ],
+        }
+    )
+
+    assert bundle.exploratory_queries.enabled is False
+    assert bundle.exploratory_queries.allowed_roles == []
+    assert bundle.entities[0].exploratory.enabled is False
+    assert bundle.entities[0].exploratory.mandatory_filters == []
+    assert bundle.entities[0].measures[0].allow_exploratory is False
+
+
+def test_exploratory_policy_parses_enabled_domain_entity_and_measure() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "exploratory_queries": {
+                "enabled": True,
+                "allowed_roles": ["analyst"],
+                "max_range_days": 31,
+                "max_aggregations": 4,
+            },
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "order_id",
+                    "exploratory": {
+                        "enabled": True,
+                        "mandatory_filters": [
+                            {"name": "exclude_test", "field": "is_test", "operator": "eq", "value": 0}
+                        ],
+                    },
+                    "measures": [
+                        {
+                            "name": "amount",
+                            "column": "amount",
+                            "type": "decimal",
+                            "allow_exploratory": True,
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+    assert bundle.exploratory_queries.max_range_days == 31
+    assert bundle.entities[0].exploratory.mandatory_filters[0].field == "is_test"
+    assert bundle.entities[0].measures[0].allow_exploratory is True
+
+
+@pytest.mark.parametrize("field", ["max_range_days", "max_aggregations", "max_dimensions", "max_filters", "max_aggregation_filters", "max_having", "max_join_depth", "max_limit"])
+def test_exploratory_policy_rejects_non_positive_limits(field: str) -> None:
+    with pytest.raises(ValidationError):
+        DomainBundle.model_validate(
+            {
+                "version": "1.0",
+                "domain": "sales",
+                "datasource": "analytics",
+                "exploratory_queries": {field: 0},
+            }
+        )
