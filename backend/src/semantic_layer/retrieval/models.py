@@ -243,6 +243,54 @@ class ExecuteSemanticQueryResponse(BaseModel):
     lineage_summary: LineageSummaryModel
 
 
+class ExploratoryNormalizedQueryModel(BaseModel):
+    """Normalized exploratory plan returned with an unverified result."""
+
+    root_entity: str
+    aggregations: list[dict[str, Any]] = Field(default_factory=list)
+    dimensions: list[str] = Field(default_factory=list)
+    time_dimension: dict[str, Any] | None = None
+    filters: list[dict[str, Any]] = Field(default_factory=list)
+    having: list[dict[str, Any]] = Field(default_factory=list)
+    order_by: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExploratoryOutputColumnModel(BaseModel):
+    """Typed column descriptor in exploratory query responses."""
+
+    name: str
+    type: str
+    role: Literal["dimension", "time_dimension", "aggregation"]
+
+
+class ExploratoryLineageSummaryModel(LineageSummaryModel):
+    """Exploratory lineage, including its root and mandatory policy names."""
+
+    root_entity: str
+    join_paths: list[str] = Field(default_factory=list)
+    mandatory_filter_policies: list[str] = Field(default_factory=list)
+    caveats: list[str] = Field(default_factory=list)
+
+
+class ExecuteExploratoryQueryResponse(BaseModel):
+    """Output schema for execute_exploratory_query."""
+
+    query_id: str
+    trace_id: str
+    query_type: Literal["exploratory"] = "exploratory"
+    governance_status: Literal["unverified"] = "unverified"
+    warning: str = "This result uses ad hoc aggregations, not governed metrics."
+    dry_run: bool = False
+    normalized_query: ExploratoryNormalizedQueryModel
+    columns: list[ExploratoryOutputColumnModel] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+    is_truncated: bool = False
+    truncation_reason: str | None = None
+    execution_time_ms: int = 0
+    lineage_summary: ExploratoryLineageSummaryModel
+
+
 class ExplainQueryLineageRequest(_StrictAgentRequest):
     """Input schema for explain_query_lineage (zero auth fields)."""
 
