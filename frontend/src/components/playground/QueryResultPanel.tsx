@@ -35,9 +35,64 @@ function formatCellValue(val: unknown): string {
   return String(val);
 }
 
+function ResultTable({ result }: { result: ExecuteSemanticQueryResponse | ExecuteExploratoryQueryResponse }) {
+  const { t } = useI18n();
+  return (
+    <div className="border-b border-[var(--sl-border)]">
+      {result.rows.length === 0 ? (
+        <div className="p-4 text-xs font-mono text-[var(--sl-ink-muted)]">
+          {result.dry_run
+            ? t('playground.resultNoRowsDryRun')
+            : t('playground.resultNoRowsData')}
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-[var(--sl-border)] bg-[var(--sl-bg)] font-mono">
+                {result.columns.map((col) => (
+                  <th key={col.name} className="px-3.5 py-2.5 whitespace-nowrap">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-[var(--sl-ink)]">
+                        {col.name}
+                      </span>
+                      <span className="text-[10px] px-1 py-0.5 rounded border border-[var(--sl-border)] text-[var(--sl-ink-subtle)]">
+                        {col.role}:{col.type}
+                      </span>
+                      {'non_additive' in col && col.non_additive && (
+                        <span className="text-[10px] px-1 py-0.5 rounded bg-[var(--sl-amber-soft)] text-[var(--sl-amber)]">
+                          {t('playground.detailsNonAdditive')}
+                        </span>
+                      )}
+                    </div>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--sl-border)] font-mono">
+              {result.rows.map((row, rowIdx) => (
+                <tr key={rowIdx} className="hover:bg-[var(--sl-bg)]/60">
+                  {result.columns.map((col) => (
+                    <td
+                      key={col.name}
+                      className="px-3.5 py-2 whitespace-nowrap text-[var(--sl-ink)] tabular-nums"
+                    >
+                      {formatCellValue(row[col.name])}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function QueryResultPanel({
   result,
-  exploratoryResult = null,
+  exploratoryResult,
   error,
   isLoading,
   canViewCompiledSql,
@@ -177,22 +232,49 @@ export function QueryResultPanel({
   if (exploratoryResult) {
     const sql = exploratoryResult.lineage_summary.compiled_sql;
     const showSql = canViewCompiledSql && Boolean(sql?.trim()) && sql !== '[redacted]';
-    return <div className="sl-card rounded-lg overflow-hidden" data-testid="exploratory-result-panel">
-      <div data-testid="unverified-governance-banner" className="p-3 bg-[var(--sl-amber-soft)] text-[var(--sl-amber)] font-semibold">UNVERIFIED · {exploratoryResult.warning}</div>
-      <div className="p-4 space-y-4 text-xs"><div className="flex gap-3 font-mono"><span>{exploratoryResult.query_id}</span><span>{exploratoryResult.execution_time_ms}ms</span><span>{exploratoryResult.row_count} rows</span></div>
-      <section><b>Data</b><pre className="overflow-x-auto">{JSON.stringify(exploratoryResult.rows, null, 2)}</pre></section>
-      <section data-testid="exploratory-normalized-plan"><b>Normalized Plan</b><pre>{JSON.stringify(exploratoryResult.normalized_query, null, 2)}</pre></section>
-      <section data-testid="exploratory-joins"><b>Join Paths</b><p>{exploratoryResult.lineage_summary.join_paths.join(', ') || 'None'}</p></section>
-      <section data-testid="exploratory-mandatory-policies"><b>Mandatory Policies</b><p>{exploratoryResult.lineage_summary.mandatory_filter_policies.join(', ') || 'None'}</p></section>
-      <section data-testid="exploratory-caveats"><b>Caveats</b><p>{exploratoryResult.lineage_summary.caveats.join(', ') || 'None'}</p></section>
-      <section><b>Compiled SQL</b>{showSql ? <pre data-testid="exploratory-compiled-sql">{sql}</pre> : <p data-testid="exploratory-sql-not-returned">SQL was not returned for this caller.</p>}</section></div>
-    </div>;
+    const lineage = exploratoryResult.lineage_summary;
+    return (
+      <div className="sl-card min-w-0 overflow-hidden rounded-lg" data-testid="exploratory-result-panel">
+        <header className="flex flex-wrap items-center gap-2 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] px-4 py-3 text-xs">
+          <h3 className="font-bold">{t('playground.resultTitle')}</h3>
+          {exploratoryResult.dry_run && <span className="rounded bg-[var(--sl-amber-soft)] px-2 py-0.5 font-mono text-[var(--sl-amber)]">{t('playground.resultDryRunBadge')}</span>}
+          <span className="break-all rounded border border-[var(--sl-border)] px-2 py-0.5 font-mono text-[var(--sl-ink-muted)]">{t('playground.resultQueryId')}: {exploratoryResult.query_id}</span>
+          <span className="rounded bg-[var(--sl-emerald-soft)] px-2 py-0.5 font-mono text-[var(--sl-emerald)]">{t('playground.resultLatencyLabel')}: {exploratoryResult.execution_time_ms}ms</span>
+          <span className="rounded bg-[var(--sl-accent-soft)] px-2 py-0.5 font-mono text-[var(--sl-accent)]">{t('playground.exploratoryRows').replace('{count}', String(exploratoryResult.row_count))}</span>
+        </header>
+        <div data-testid="unverified-governance-banner" className="flex items-start gap-2 bg-[var(--sl-amber-soft)] px-4 py-3 text-xs text-[var(--sl-amber)]">
+          <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0" />
+          <span><strong>{t('playground.unverified')}</strong> · {exploratoryResult.warning}</span>
+        </div>
+        <ResultTable result={exploratoryResult} />
+        <div className="grid gap-3 p-4 text-xs sm:grid-cols-2">
+          <section data-testid="exploratory-normalized-plan" className="min-w-0 rounded-md border border-[var(--sl-border)] p-3 sm:col-span-2">
+            <h4 className="mb-2 font-semibold">{t('playground.normalizedPlan')}</h4>
+            <pre className="max-h-72 overflow-auto rounded bg-[var(--sl-bg)] p-3 text-[var(--sl-ink-muted)]">{JSON.stringify(exploratoryResult.normalized_query, null, 2)}</pre>
+          </section>
+          {([
+            ['exploratory-joins', 'playground.joinPaths', lineage.join_paths],
+            ['exploratory-mandatory-policies', 'playground.mandatoryPolicies', lineage.mandatory_filter_policies],
+            ['exploratory-caveats', 'playground.resultCaveats', lineage.caveats],
+          ] as const).map(([id, title, values]) => (
+            <section key={id} data-testid={id} className="min-w-0 rounded-md border border-[var(--sl-border)] p-3">
+              <h4 className="mb-2 font-semibold">{t(title)}</h4>
+              {values.length ? <ul className="list-disc space-y-1 break-words pl-4 text-[var(--sl-ink-muted)]">{values.map((value, i) => <li key={i}>{value}</li>)}</ul> : <p className="text-[var(--sl-ink-subtle)]">{t('common.none')}</p>}
+            </section>
+          ))}
+          <section className="min-w-0 space-y-2 sm:col-span-2">
+            <h4 className="font-semibold">{t('playground.resultCompiledSql')}</h4>
+            {showSql ? <pre data-testid="exploratory-compiled-sql" className="overflow-x-auto rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] p-3">{sql}</pre> : <p data-testid="exploratory-sql-not-returned" className="text-[var(--sl-ink-muted)]">{t('playground.sqlNotReturned')}</p>}
+          </section>
+        </div>
+      </div>
+    );
   }
 
   if (!result) {
     return (
       <div className="sl-card rounded-lg p-6 text-xs font-mono text-[var(--sl-ink-subtle)]">
-        {t('playground.resultEmpty')}
+        {t(exploratoryResult === null ? 'playground.exploratoryEmpty' : 'playground.resultEmpty')}
       </div>
     );
   }
@@ -260,56 +342,7 @@ export function QueryResultPanel({
         </div>
       )}
 
-      {/* Results Data Table */}
-      <div className="border-b border-[var(--sl-border)]">
-        {result.rows.length === 0 ? (
-          <div className="p-4 text-xs font-mono text-[var(--sl-ink-muted)]">
-            {result.dry_run
-              ? t('playground.resultNoRowsDryRun')
-              : t('playground.resultNoRowsData')}
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-[var(--sl-border)] bg-[var(--sl-bg)] font-mono">
-                  {result.columns.map((col) => (
-                    <th key={col.name} className="px-3.5 py-2.5 whitespace-nowrap">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-semibold text-[var(--sl-ink)]">
-                          {col.name}
-                        </span>
-                        <span className="text-[10px] px-1 py-0.5 rounded border border-[var(--sl-border)] text-[var(--sl-ink-subtle)]">
-                          {col.role}:{col.type}
-                        </span>
-                        {col.non_additive && (
-                          <span className="text-[10px] px-1 py-0.5 rounded bg-[var(--sl-amber-soft)] text-[var(--sl-amber)]">
-                            {t('playground.detailsNonAdditive')}
-                          </span>
-                        )}
-                      </div>
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--sl-border)] font-mono">
-                {result.rows.map((row, rowIdx) => (
-                  <tr key={rowIdx} className="hover:bg-[var(--sl-bg)]/60">
-                    {result.columns.map((col) => (
-                      <td
-                        key={col.name}
-                        className="px-3.5 py-2 whitespace-nowrap text-[var(--sl-ink)] tabular-nums"
-                      >
-                        {formatCellValue(row[col.name])}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+      <ResultTable result={result} />
 
       {/* Governance & Provenance */}
       <div className="p-4 border-b border-[var(--sl-border)] bg-[var(--sl-bg)]/50 space-y-3">

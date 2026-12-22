@@ -1267,10 +1267,22 @@ export function PlaygroundPage() {
         </div>
 
         {/* Right Column: Step 4 DSL Builder & Result Panel */}
-        <div className="xl:col-span-7 space-y-5">
-          <div className="flex gap-1 rounded-md border border-[var(--sl-border)] p-1 w-fit">
-            <button type="button" data-testid="playground-mode-governed" onClick={() => setQueryMode('governed')} className={queryMode === 'governed' ? 'font-semibold' : ''}>Governed Metrics</button>
-            <button type="button" data-testid="playground-mode-exploratory" onClick={() => setQueryMode('exploratory')} className={queryMode === 'exploratory' ? 'font-semibold' : ''}>Exploratory Aggregation</button>
+        <div className="min-w-0 xl:col-span-7 space-y-5">
+          <div role="group" aria-label={t('playground.queryMode')} className="inline-flex max-w-full rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] p-0.5">
+            {(['governed', 'exploratory'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={queryMode === mode}
+                data-testid={`playground-mode-${mode}`}
+                onClick={() => setQueryMode(mode)}
+                className={`rounded px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-[var(--sl-accent)] ${queryMode === mode
+                  ? 'bg-[var(--sl-surface)] text-[var(--sl-accent)] shadow-xs'
+                  : 'text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'}`}
+              >
+                {t(mode === 'governed' ? 'playground.governedMode' : 'playground.exploratoryMode')}
+              </button>
+            ))}
           </div>
           {queryMode === 'governed' ? <>
             <DslBuilderPanel

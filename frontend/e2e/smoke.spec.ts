@@ -503,7 +503,7 @@ test('full console smoke flow: Login -> Overview -> DataSources -> Models -> Pla
   }));
   await page.getByTestId('exploratory-dry-run-btn').click();
   await expect(page.getByTestId('unverified-governance-banner')).toContainText('UNVERIFIED');
-  await expect(page.getByTestId('exploratory-result-panel')).toContainText('0 rows');
+  await expect(page.getByTestId('exploratory-result-panel')).toContainText('0 行');
   await page.getByTestId('exploratory-execute-btn').click();
   await expect(page.getByTestId('exploratory-result-panel')).toContainText('128500.5');
   await expect(page.getByTestId('exploratory-mandatory-policies')).toContainText('exclude_test_orders');

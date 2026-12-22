@@ -585,7 +585,11 @@ describe('Agent Playground & Query Audit Console', () => {
       if (url.endsWith('/api/v1/agent/tools/get_model_details')) return jsonResponse(detailsPayload);
       if (url.endsWith('/api/v1/agent/tools/execute_exploratory_query')) {
         exploratoryPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        return jsonResponse(exploratoryResponse);
+        return jsonResponse(exploratoryPayload?.dry_run ? exploratoryResponse : {
+          ...exploratoryResponse, dry_run: false,
+          columns: [{ name: 'row_count', role: 'aggregation', type: 'integer' }],
+          rows: [{ row_count: 42 }], row_count: 1,
+        });
       }
       return jsonResponse({ detail: 'not found' }, 404);
     });
@@ -611,6 +615,12 @@ describe('Agent Playground & Query Audit Console', () => {
     expect(screen.getByTestId('exploratory-caveats')).toHaveTextContent('Exploratory query');
     expect(screen.getByTestId('exploratory-sql-not-returned')).toBeInTheDocument();
     expect(screen.queryByTestId('exploratory-compiled-sql')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId('exploratory-execute-btn'));
+    const table = await within(screen.getByTestId('exploratory-result-panel')).findByRole('table');
+    expect(within(table).getByRole('columnheader', { name: /row_count/ })).toBeVisible();
+    expect(within(table).getByRole('cell', { name: '42' })).toBeVisible();
+    expect(screen.getByTestId('unverified-governance-banner')).toBeVisible();
 
     await user.click(screen.getByTestId('playground-mode-governed'));
     expect(await screen.findByTestId('dsl-metric-chip-net_revenue')).toBeInTheDocument();
