@@ -1,6 +1,7 @@
 import { useMutation, type UseMutationOptions } from '@tanstack/react-query';
 import {
   apiFetch,
+  type ExecuteExploratoryQueryResponse,
   type ExecuteSemanticQueryResponse,
   type GetModelDetailsResponse,
   type LookupDimensionValuesResponse,
@@ -84,6 +85,43 @@ export interface SemanticQueryDSL {
   filters?: FilterConditionDSL[];
   join_hints?: Record<string, string>;
   unshared_dimension_mode?: UnsharedDimensionMode;
+  order_by?: OrderByDSL[];
+  limit?: number;
+  dry_run?: boolean;
+}
+
+export type ExploratoryAggregationFunction =
+  | 'count_rows'
+  | 'count_non_null'
+  | 'count_distinct'
+  | 'sum'
+  | 'avg'
+  | 'min'
+  | 'max';
+
+export interface ExploratoryPurposeDSL {
+  user_question: string;
+  reason: string;
+  considered_metrics: string[];
+}
+
+export interface ExploratoryAggregationDSL {
+  function: ExploratoryAggregationFunction;
+  field: string | null;
+  alias: string;
+  filters?: FilterConditionDSL[];
+}
+
+export interface ExploratoryQueryDSL {
+  domain: string;
+  root_entity: string;
+  purpose: ExploratoryPurposeDSL;
+  aggregations: ExploratoryAggregationDSL[];
+  dimensions?: string[];
+  time_dimension?: TimeDimensionDSL | null;
+  filters?: FilterConditionDSL[];
+  having?: FilterConditionDSL[];
+  join_hints?: Record<string, string>;
   order_by?: OrderByDSL[];
   limit?: number;
   dry_run?: boolean;
@@ -227,6 +265,15 @@ export function executeSemanticQuery(
   );
 }
 
+export function executeExploratoryQuery(
+  payload: ExploratoryQueryDSL,
+): Promise<ExecuteExploratoryQueryResponse> {
+  return apiFetch<ExecuteExploratoryQueryResponse>(
+    '/api/v1/agent/tools/execute_exploratory_query',
+    { method: 'POST', body: JSON.stringify(payload) },
+  );
+}
+
 export function useSearchSemanticAssetsMutation(
   options?: UseMutationOptions<SearchAssetsResponse, Error, SearchAssetsInput>,
 ) {
@@ -265,4 +312,10 @@ export function useExecuteSemanticQueryMutation(
     ...options,
     mutationFn: executeSemanticQuery,
   });
+}
+
+export function useExecuteExploratoryQueryMutation(
+  options?: UseMutationOptions<ExecuteExploratoryQueryResponse, Error, ExploratoryQueryDSL>,
+) {
+  return useMutation({ ...options, mutationFn: executeExploratoryQuery });
 }

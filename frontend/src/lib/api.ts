@@ -327,6 +327,36 @@ export interface GetModelDetailsResponse {
   domains: DomainSummaryModel[];
   entities: EntityDetailModel[];
   metrics: MetricDetailModel[];
+  exploratory?: ExploratoryMetadataModel | null;
+}
+
+export interface ExploratoryDimensionCapabilityModel {
+  name: string;
+  type: string;
+  functions: string[];
+}
+
+export interface ExploratoryMeasureCapabilityModel {
+  name: string;
+  type: string;
+  functions: string[];
+}
+
+export interface ExploratoryEntityCapabilityModel {
+  name: string;
+  available: true;
+  dimensions: ExploratoryDimensionCapabilityModel[];
+  measures: ExploratoryMeasureCapabilityModel[];
+}
+
+export interface ExploratoryDomainCapabilityModel {
+  domain: string;
+  entities: ExploratoryEntityCapabilityModel[];
+  limits: Record<string, number>;
+}
+
+export interface ExploratoryMetadataModel {
+  domains: ExploratoryDomainCapabilityModel[];
 }
 
 export interface EnumMatchItem {
@@ -367,6 +397,43 @@ export interface ExecuteSemanticQueryResponse {
   truncation_reason: string | null;
   execution_time_ms: number;
   lineage_summary: LineageSummaryModel;
+}
+
+export interface ExploratoryNormalizedQueryModel {
+  root_entity: string;
+  aggregations: Record<string, unknown>[];
+  dimensions: string[];
+  time_dimension: Record<string, unknown> | null;
+  filters: Record<string, unknown>[];
+  having: Record<string, unknown>[];
+  order_by: Record<string, unknown>[];
+}
+
+export interface ExploratoryLineageSummaryModel {
+  datasource: string;
+  root_entity: string;
+  join_paths: string[];
+  mandatory_filter_policies: string[];
+  applied_filters: string[];
+  caveats: string[];
+  compiled_sql: string | null;
+}
+
+export interface ExecuteExploratoryQueryResponse {
+  query_id: string;
+  trace_id: string;
+  query_type: 'exploratory';
+  governance_status: 'unverified';
+  warning: string;
+  dry_run: boolean;
+  normalized_query: ExploratoryNormalizedQueryModel;
+  columns: Array<{ name: string; type: string; role: 'dimension' | 'time_dimension' | 'aggregation' }>;
+  rows: Record<string, unknown>[];
+  row_count: number;
+  is_truncated: boolean;
+  truncation_reason: string | null;
+  execution_time_ms: number;
+  lineage_summary: ExploratoryLineageSummaryModel;
 }
 
 export interface SelfHealingErrorPayload {

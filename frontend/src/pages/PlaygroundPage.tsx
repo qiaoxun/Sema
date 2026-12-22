@@ -21,11 +21,14 @@ import {
   type DslEditorMode,
 } from '../components/playground/DslBuilderPanel';
 import { QueryResultPanel } from '../components/playground/QueryResultPanel';
+import { ExploratoryDslBuilderPanel } from '../components/playground/ExploratoryDslBuilderPanel';
 import {
+  useExecuteExploratoryQueryMutation,
   useExecuteSemanticQueryMutation,
   useGetModelDetailsMutation,
   useLookupDimensionValuesMutation,
   useSearchSemanticAssetsMutation,
+  type ExploratoryQueryDSL,
   type SemanticQueryDSL,
   type TimeGranularity,
 } from '../lib/agentApi';
@@ -151,11 +154,19 @@ export function PlaygroundPage() {
     dry_run: false,
   });
   const [dslEditorMode, setDslEditorMode] = useState<DslEditorMode>('visual');
+  const [queryMode, setQueryMode] = useState<'governed' | 'exploratory'>('governed');
+  const [exploratoryDsl, setExploratoryDsl] = useState<ExploratoryQueryDSL>({
+    domain: '', root_entity: '',
+    purpose: { user_question: '', reason: '', considered_metrics: [] },
+    aggregations: [{ function: 'count_rows', field: null, alias: 'row_count', filters: [] }],
+    dimensions: [], filters: [], having: [], join_hints: {}, order_by: [], limit: 500, dry_run: false,
+  });
 
   const searchMutation = useSearchSemanticAssetsMutation();
   const detailsMutation = useGetModelDetailsMutation();
   const lookupMutation = useLookupDimensionValuesMutation();
   const executeMutation = useExecuteSemanticQueryMutation();
+  const executeExploratoryMutation = useExecuteExploratoryQueryMutation();
 
   const availableMetrics = detailsMutation.data?.metrics ?? [];
   const availableDimensions = useMemo(() => {
@@ -407,6 +418,12 @@ export function PlaygroundPage() {
     const updated: SemanticQueryDSL = { ...nextDsl, dry_run: dryRun };
     setDsl(updated);
     executeMutation.mutate(updated);
+  }
+
+  function handleExecuteExploratoryDsl(nextDsl: ExploratoryQueryDSL, dryRun: boolean) {
+    const updated = { ...nextDsl, dry_run: dryRun };
+    setExploratoryDsl(updated);
+    executeExploratoryMutation.mutate(updated);
   }
 
   const searchResults = searchMutation.data;
@@ -1251,24 +1268,45 @@ export function PlaygroundPage() {
 
         {/* Right Column: Step 4 DSL Builder & Result Panel */}
         <div className="xl:col-span-7 space-y-5">
-          <DslBuilderPanel
-            dsl={dsl}
-            onChange={setDsl}
-            onExecute={handleExecuteDsl}
-            isExecuting={executeMutation.isPending}
-            availableMetrics={availableMetrics}
-            availableDimensions={availableDimensions}
-            mode={dslEditorMode}
-            onModeChange={setDslEditorMode}
-          />
+          <div className="flex gap-1 rounded-md border border-[var(--sl-border)] p-1 w-fit">
+            <button type="button" data-testid="playground-mode-governed" onClick={() => setQueryMode('governed')} className={queryMode === 'governed' ? 'font-semibold' : ''}>Governed Metrics</button>
+            <button type="button" data-testid="playground-mode-exploratory" onClick={() => setQueryMode('exploratory')} className={queryMode === 'exploratory' ? 'font-semibold' : ''}>Exploratory Aggregation</button>
+          </div>
+          {queryMode === 'governed' ? <>
+            <DslBuilderPanel
+              dsl={dsl}
+              onChange={setDsl}
+              onExecute={handleExecuteDsl}
+              isExecuting={executeMutation.isPending}
+              availableMetrics={availableMetrics}
+              availableDimensions={availableDimensions}
+              mode={dslEditorMode}
+              onModeChange={setDslEditorMode}
+            />
+            <QueryResultPanel
+              result={executeMutation.data ?? null}
+              error={executeMutation.error ?? null}
+              isLoading={executeMutation.isPending}
+              canViewCompiledSql={Boolean(caller?.can_view_compiled_sql)}
+              onOpenJsonEditor={() => setDslEditorMode('json')}
+            />
+          </> : <>
+            <ExploratoryDslBuilderPanel
+              dsl={exploratoryDsl}
+              onChange={setExploratoryDsl}
+              onExecute={handleExecuteExploratoryDsl}
+              isExecuting={executeExploratoryMutation.isPending}
+              metadata={detailsMutation.data?.exploratory}
+            />
+            <QueryResultPanel
+              result={null}
+              exploratoryResult={executeExploratoryMutation.data ?? null}
+              error={executeExploratoryMutation.error ?? null}
+              isLoading={executeExploratoryMutation.isPending}
+              canViewCompiledSql={Boolean(caller?.can_view_compiled_sql)}
+            />
+          </>}
 
-          <QueryResultPanel
-            result={executeMutation.data ?? null}
-            error={executeMutation.error ?? null}
-            isLoading={executeMutation.isPending}
-            canViewCompiledSql={Boolean(caller?.can_view_compiled_sql)}
-            onOpenJsonEditor={() => setDslEditorMode('json')}
-          />
         </div>
       </div>
     </div>

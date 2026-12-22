@@ -16,12 +16,13 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { ApiError, type ExecuteSemanticQueryResponse } from '../../lib/api';
+import { ApiError, type ExecuteExploratoryQueryResponse, type ExecuteSemanticQueryResponse } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import { useTheme } from '../../lib/theme';
 
 interface QueryResultPanelProps {
   result: ExecuteSemanticQueryResponse | null;
+  exploratoryResult?: ExecuteExploratoryQueryResponse | null;
   error: ApiError | Error | null;
   isLoading: boolean;
   canViewCompiledSql: boolean;
@@ -36,6 +37,7 @@ function formatCellValue(val: unknown): string {
 
 export function QueryResultPanel({
   result,
+  exploratoryResult = null,
   error,
   isLoading,
   canViewCompiledSql,
@@ -170,6 +172,21 @@ export function QueryResultPanel({
         </div>
       </div>
     );
+  }
+
+  if (exploratoryResult) {
+    const sql = exploratoryResult.lineage_summary.compiled_sql;
+    const showSql = canViewCompiledSql && Boolean(sql?.trim()) && sql !== '[redacted]';
+    return <div className="sl-card rounded-lg overflow-hidden" data-testid="exploratory-result-panel">
+      <div data-testid="unverified-governance-banner" className="p-3 bg-[var(--sl-amber-soft)] text-[var(--sl-amber)] font-semibold">UNVERIFIED · {exploratoryResult.warning}</div>
+      <div className="p-4 space-y-4 text-xs"><div className="flex gap-3 font-mono"><span>{exploratoryResult.query_id}</span><span>{exploratoryResult.execution_time_ms}ms</span><span>{exploratoryResult.row_count} rows</span></div>
+      <section><b>Data</b><pre className="overflow-x-auto">{JSON.stringify(exploratoryResult.rows, null, 2)}</pre></section>
+      <section data-testid="exploratory-normalized-plan"><b>Normalized Plan</b><pre>{JSON.stringify(exploratoryResult.normalized_query, null, 2)}</pre></section>
+      <section data-testid="exploratory-joins"><b>Join Paths</b><p>{exploratoryResult.lineage_summary.join_paths.join(', ') || 'None'}</p></section>
+      <section data-testid="exploratory-mandatory-policies"><b>Mandatory Policies</b><p>{exploratoryResult.lineage_summary.mandatory_filter_policies.join(', ') || 'None'}</p></section>
+      <section data-testid="exploratory-caveats"><b>Caveats</b><p>{exploratoryResult.lineage_summary.caveats.join(', ') || 'None'}</p></section>
+      <section><b>Compiled SQL</b>{showSql ? <pre data-testid="exploratory-compiled-sql">{sql}</pre> : <p data-testid="exploratory-sql-not-returned">SQL was not returned for this caller.</p>}</section></div>
+    </div>;
   }
 
   if (!result) {
