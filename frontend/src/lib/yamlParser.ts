@@ -26,6 +26,33 @@ export interface ParsedMeasure {
   column: string;
   type: string;
   description: string | null;
+  allowExploratory: boolean;
+  nonAdditive: boolean;
+}
+
+export interface ParsedMandatoryFilter {
+  name: string;
+  field: string;
+  operator: string;
+  value: unknown;
+}
+
+export interface ParsedEntityExploratoryPolicy {
+  enabled: boolean;
+  mandatoryFilters: ParsedMandatoryFilter[];
+}
+
+export interface ParsedDomainExploratoryPolicy {
+  enabled: boolean;
+  allowedRoles: string[];
+  maxRangeDays: number | null;
+  maxAggregations: number | null;
+  maxDimensions: number | null;
+  maxFilters: number | null;
+  maxAggregationFilters: number | null;
+  maxHaving: number | null;
+  maxJoinDepth: number | null;
+  maxLimit: number | null;
 }
 
 export interface ParsedRelationship {
@@ -51,6 +78,7 @@ export interface ParsedEntity {
   partitionDimension: string | null;
   partitionFormat: string | null;
   caveats: string[];
+  exploratory: ParsedEntityExploratoryPolicy;
   dimensions: ParsedDimension[];
   measures: ParsedMeasure[];
   relationships: ParsedRelationship[];
@@ -92,6 +120,7 @@ export interface ParsedDomainPreview {
   datasource: string;
   displayName: string | null;
   timezone: string;
+  exploratory: ParsedDomainExploratoryPolicy;
   entities: ParsedEntity[];
   metrics: ParsedMetric[];
   relationships: ParsedRelationship[];
@@ -113,6 +142,7 @@ const EMPTY_PREVIEW: ParsedDomainPreview = {
   datasource: '',
   displayName: null,
   timezone: 'UTC',
+  exploratory: { enabled: false, allowedRoles: [], maxRangeDays: null, maxAggregations: null, maxDimensions: null, maxFilters: null, maxAggregationFilters: null, maxHaving: null, maxJoinDepth: null, maxLimit: null },
   entities: [],
   metrics: [],
   relationships: [],
@@ -134,6 +164,33 @@ function asStringArray(value: unknown): string[] {
   return value
     .map((item) => (typeof item === 'string' ? item.trim() : String(item ?? '').trim()))
     .filter(Boolean);
+}
+
+function asPositiveInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function parseDomainExploratoryPolicy(value: unknown): ParsedDomainExploratoryPolicy {
+  const raw = isRecord(value) ? value : {};
+  return {
+    enabled: Boolean(raw.enabled), allowedRoles: asStringArray(raw.allowed_roles),
+    maxRangeDays: asPositiveInt(raw.max_range_days), maxAggregations: asPositiveInt(raw.max_aggregations),
+    maxDimensions: asPositiveInt(raw.max_dimensions), maxFilters: asPositiveInt(raw.max_filters),
+    maxAggregationFilters: asPositiveInt(raw.max_aggregation_filters), maxHaving: asPositiveInt(raw.max_having),
+    maxJoinDepth: asPositiveInt(raw.max_join_depth), maxLimit: asPositiveInt(raw.max_limit),
+  };
+}
+
+function parseEntityExploratoryPolicy(value: unknown): ParsedEntityExploratoryPolicy {
+  const raw = isRecord(value) ? value : {};
+  const mandatoryFilters = Array.isArray(raw.mandatory_filters) ? raw.mandatory_filters.flatMap((item) => {
+    if (!isRecord(item)) return [];
+    const name = asString(item.name);
+    const field = asString(item.field);
+    const operator = asString(item.operator);
+    return name && field && operator ? [{ name, field, operator, value: item.value }] : [];
+  }) : [];
+  return { enabled: Boolean(raw.enabled), mandatoryFilters };
 }
 
 export function normalizeBundlePath(rawPath: string): string {
@@ -387,6 +444,8 @@ export function parseDomainBundleYaml(files: Record<string, string>): ParsedDoma
             column: asString(rawMeasure.column) ?? measName,
             type: asString(rawMeasure.type) ?? 'decimal',
             description: asString(rawMeasure.description),
+            allowExploratory: Boolean(rawMeasure.allow_exploratory),
+            nonAdditive: Boolean(rawMeasure.non_additive),
           });
         }
       }
@@ -425,6 +484,7 @@ export function parseDomainBundleYaml(files: Record<string, string>): ParsedDoma
         partitionDimension,
         partitionFormat,
         caveats: asStringArray(rawEntity.caveats),
+        exploratory: parseEntityExploratoryPolicy(rawEntity.exploratory),
         dimensions,
         measures,
         relationships,
@@ -470,6 +530,7 @@ export function parseDomainBundleYaml(files: Record<string, string>): ParsedDoma
     datasource: asString(merged.datasource) ?? '',
     displayName: asString(merged.display_name),
     timezone: asString(merged.timezone) ?? 'UTC',
+    exploratory: parseDomainExploratoryPolicy(merged.exploratory_queries),
     entities,
     metrics,
     relationships: allRelationships,
@@ -814,10 +875,36 @@ export type RelationshipCardinality =
 
 export type JoinType = 'left' | 'inner';
 
+export interface DomainExploratoryPolicyInput {
+  enabled: boolean;
+  allowedRoles: string[];
+  maxRangeDays?: number | null;
+  maxAggregations?: number | null;
+  maxDimensions?: number | null;
+  maxFilters?: number | null;
+  maxAggregationFilters?: number | null;
+  maxHaving?: number | null;
+  maxJoinDepth?: number | null;
+  maxLimit?: number | null;
+}
+
 export interface DomainMetadataPatch {
   displayName?: string | null;
   datasource?: string;
   timezone?: string;
+  exploratory?: DomainExploratoryPolicyInput;
+}
+
+export interface MandatoryFilterInput {
+  name: string;
+  field: string;
+  operator: string;
+  value: unknown;
+}
+
+export interface EntityExploratoryPolicyInput {
+  enabled: boolean;
+  mandatoryFilters: MandatoryFilterInput[];
 }
 
 export interface DimensionInput {
@@ -835,6 +922,8 @@ export interface MeasureInput {
   column: string;
   type: 'integer' | 'decimal' | string;
   description?: string | null;
+  allowExploratory?: boolean;
+  nonAdditive?: boolean;
 }
 
 export interface EntityPatchInput {
@@ -844,6 +933,7 @@ export interface EntityPatchInput {
   virtualView?: string | null;
   primaryKey: string;
   defaultTimeDimension?: string | null;
+  exploratory?: EntityExploratoryPolicyInput;
   dimensions: DimensionInput[];
   measures: MeasureInput[];
 }
@@ -1080,6 +1170,27 @@ export function updateDomainMetadataInBundle(
   if (patch.timezone !== undefined) {
     nextDoc.timezone = patch.timezone.trim() || 'UTC';
   }
+  if (patch.exploratory !== undefined) {
+    const policy = patch.exploratory;
+    const out: Record<string, unknown> = isRecord(nextDoc.exploratory_queries)
+      ? { ...nextDoc.exploratory_queries, enabled: policy.enabled }
+      : { enabled: policy.enabled };
+    const roles = policy.allowedRoles.map((role) => role.trim()).filter(Boolean);
+    if (roles.length) out.allowed_roles = roles;
+    else delete out.allowed_roles;
+    const limits: Array<[keyof DomainExploratoryPolicyInput, string]> = [
+      ['maxRangeDays', 'max_range_days'], ['maxAggregations', 'max_aggregations'],
+      ['maxDimensions', 'max_dimensions'], ['maxFilters', 'max_filters'],
+      ['maxAggregationFilters', 'max_aggregation_filters'], ['maxHaving', 'max_having'],
+      ['maxJoinDepth', 'max_join_depth'], ['maxLimit', 'max_limit'],
+    ];
+    for (const [inputKey, yamlKey] of limits) {
+      const value = policy[inputKey];
+      if (typeof value === 'number' && Number.isInteger(value) && value > 0) out[yamlKey] = value;
+      else delete out[yamlKey];
+    }
+    nextDoc.exploratory_queries = out;
+  }
   return {
     ...files,
     [targetPath]: dumpYaml(nextDoc),
@@ -1130,6 +1241,10 @@ function buildYamlMeasure(
   } else {
     delete out.description;
   }
+  if (meas.allowExploratory) out.allow_exploratory = true;
+  else delete out.allow_exploratory;
+  if (meas.nonAdditive) out.non_additive = true;
+  else delete out.non_additive;
   return out;
 }
 
@@ -1167,6 +1282,17 @@ export function upsertEntityInBundle(
       base.default_time_dimension = patch.defaultTimeDimension.trim();
     } else {
       delete base.default_time_dimension;
+    }
+    if (patch.exploratory !== undefined) {
+      const filters = patch.exploratory.mandatoryFilters
+        .filter((filter) => filter.name.trim() && filter.field.trim() && filter.operator.trim())
+        .map((filter) => ({ name: filter.name.trim(), field: filter.field.trim(), operator: filter.operator.trim(), value: filter.value }));
+      base.exploratory = {
+        ...(isRecord(base.exploratory) ? base.exploratory : {}),
+        enabled: patch.exploratory.enabled,
+        ...(filters.length ? { mandatory_filters: filters } : {}),
+      };
+      if (filters.length === 0) delete (base.exploratory as Record<string, unknown>).mandatory_filters;
     }
 
     const existingDims = Array.isArray(base.dimensions) ? base.dimensions : [];

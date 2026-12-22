@@ -8,6 +8,8 @@ from typing import Any, TypeVar
 from semantic_layer.domain.yaml_schema import (
     DimensionDef,
     DomainBundle,
+    EntityExploratoryPolicy,
+    ExploratoryQueryPolicy,
     JoinType,
     MeasureDef,
     MetricType,
@@ -138,6 +140,7 @@ class EntityIR:
     default_time_dimension: str | None = None
     caveats: tuple[str, ...] = ()
     rls_policies: tuple[RLSPolicy, ...] = ()
+    exploratory: EntityExploratoryPolicy = field(default_factory=EntityExploratoryPolicy)
     measures: dict[str, MeasureDef] = field(default_factory=dict)
     dimensions: dict[str, DimensionDef] = field(default_factory=dict)
 
@@ -156,6 +159,7 @@ class EntityIR:
             "default_time_dimension": self.default_time_dimension,
             "caveats": list(self.caveats),
             "rls_policies": [p.model_dump(mode="json") for p in self.rls_policies],
+            "exploratory": self.exploratory.model_dump(mode="json"),
             "measures": [m.model_dump(mode="json") for m in self.measures.values()],
             "dimensions": [d.model_dump(mode="json") for d in self.dimensions.values()],
         }
@@ -178,6 +182,9 @@ class EntityIR:
             caveats=tuple(data.get("caveats", ())),
             rls_policies=tuple(
                 RLSPolicy.model_validate(p) for p in data.get("rls_policies", ())
+            ),
+            exploratory=EntityExploratoryPolicy.model_validate(
+                data.get("exploratory", {})
             ),
             measures={m.name: m for m in measures_list},
             dimensions={d.name: d for d in dims_list},
@@ -243,6 +250,9 @@ class DomainIR:
     domain: str
     datasource: str
     timezone: str = "UTC"
+    exploratory_queries: ExploratoryQueryPolicy = field(
+        default_factory=ExploratoryQueryPolicy
+    )
     display_name: str | None = None
     tenant_id: str | None = None
     imports: dict[str, str] = field(default_factory=dict)
@@ -326,6 +336,7 @@ class DomainIR:
             "domain": self.domain,
             "datasource": self.datasource,
             "timezone": self.timezone,
+            "exploratory_queries": self.exploratory_queries.model_dump(mode="json"),
             "display_name": self.display_name,
             "tenant_id": self.tenant_id,
             "imports": dict(self.imports),
@@ -348,6 +359,9 @@ class DomainIR:
             domain=str(data["domain"]),
             datasource=str(data["datasource"]),
             timezone=str(data.get("timezone", "UTC")),
+            exploratory_queries=ExploratoryQueryPolicy.model_validate(
+                data.get("exploratory_queries", {})
+            ),
             display_name=data.get("display_name"),
             tenant_id=str(data["tenant_id"]) if data.get("tenant_id") else None,
             imports={str(k): str(v) for k, v in data.get("imports", {}).items()},
@@ -393,6 +407,7 @@ def build_domain_ir(
             default_time_dimension=entity.default_time_dimension,
             caveats=tuple(entity.caveats),
             rls_policies=tuple(entity.rls_policies),
+            exploratory=entity.exploratory,
             measures={m.name: m for m in entity.measures},
             dimensions={d.name: d for d in entity.dimensions},
         )
@@ -511,6 +526,7 @@ def build_domain_ir(
         domain=bundle.domain,
         datasource=bundle.datasource,
         timezone=bundle.timezone,
+        exploratory_queries=bundle.exploratory_queries,
         display_name=bundle.display_name,
         tenant_id=tenant_id,
         imports=imports,

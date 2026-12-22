@@ -7,12 +7,13 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../../lib/i18n';
 import type {
   DimensionInput,
   EntityPatchInput,
   FieldDataType,
+  MandatoryFilterInput,
   MeasureInput,
   ParsedEntity,
   ParsedRelationship,
@@ -59,6 +60,8 @@ function toMeasureInputs(entity: ParsedEntity): MeasureInput[] {
     column: m.column,
     type: m.type,
     description: m.description,
+    allowExploratory: m.allowExploratory,
+    nonAdditive: m.nonAdditive,
   }));
 }
 
@@ -81,6 +84,12 @@ export function EntityEditor({
   );
   const [dimensions, setDimensions] = useState<DimensionInput[]>(() => toDimensionInputs(entity));
   const [measures, setMeasures] = useState<MeasureInput[]>(() => toMeasureInputs(entity));
+  const [exploratoryEnabled, setExploratoryEnabled] = useState(entity.exploratory.enabled);
+  const [mandatoryFilters, setMandatoryFilters] = useState<MandatoryFilterInput[]>(entity.exploratory.mandatoryFilters);
+  const mandatoryFilterKeySeed = useRef(0);
+  const [mandatoryFilterKeys, setMandatoryFilterKeys] = useState(() =>
+    entity.exploratory.mandatoryFilters.map((_, index) => `${entity.name}-${index}`),
+  );
 
   const [newDimName, setNewDimName] = useState('');
   const [newDimType, setNewDimType] = useState<FieldDataType>('string');
@@ -99,6 +108,11 @@ export function EntityEditor({
     setDefaultTimeDimension(entity.defaultTimeDimension ?? '');
     setDimensions(toDimensionInputs(entity));
     setMeasures(toMeasureInputs(entity));
+    setExploratoryEnabled(entity.exploratory.enabled);
+    setMandatoryFilters(entity.exploratory.mandatoryFilters);
+    setMandatoryFilterKeys(
+      entity.exploratory.mandatoryFilters.map((_, index) => `${entity.name}-${index}`),
+    );
     setConfirmDelete(false);
     setAddingRel(false);
   }, [entity]);
@@ -113,6 +127,7 @@ export function EntityEditor({
       virtualView: entity.virtualView,
       primaryKey: (override?.primaryKey ?? primaryKey).trim(),
       defaultTimeDimension: (override?.defaultTimeDimension ?? defaultTimeDimension).trim() || null,
+      exploratory: override?.exploratory ?? { enabled: exploratoryEnabled, mandatoryFilters },
       dimensions: override?.dimensions ?? dimensions,
       measures: override?.measures ?? measures,
     };
@@ -173,6 +188,12 @@ export function EntityEditor({
     onSaveEntity(entity.name, buildPatch({ measures: next }));
   }
 
+  function handleToggleMeasurePolicy(measName: string, key: 'allowExploratory' | 'nonAdditive') {
+    const next = measures.map((measure) => measure.name === measName ? { ...measure, [key]: !measure[key] } : measure);
+    setMeasures(next);
+    onSaveEntity(entity.name, buildPatch({ measures: next }));
+  }
+
   function handleAddMeasure() {
     const clean = newMeasName.trim();
     if (!clean || measures.some((m) => m.name === clean)) return;
@@ -183,6 +204,21 @@ export function EntityEditor({
     setMeasures(next);
     setNewMeasName('');
     onSaveEntity(entity.name, buildPatch({ measures: next }));
+  }
+
+  function saveExploratory(nextEnabled = exploratoryEnabled, nextFilters = mandatoryFilters) {
+    onSaveEntity(entity.name, buildPatch({ exploratory: { enabled: nextEnabled, mandatoryFilters: nextFilters } }));
+  }
+
+  function updateMandatoryFilter(index: number, patch: Partial<MandatoryFilterInput>) {
+    const next = mandatoryFilters.map((filter, current) => current === index ? { ...filter, ...patch } : filter);
+    setMandatoryFilters(next);
+  }
+
+  function parseMandatoryFilterValue(raw: string): unknown {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    try { return JSON.parse(trimmed); } catch { return raw; }
   }
 
   const otherEntities = allEntities.filter((e) => e.name !== entity.name);
@@ -498,6 +534,8 @@ export function EntityEditor({
               <span className="text-[var(--sl-emerald)] font-semibold truncate">
                 {meas.name} <span className="text-[10px] opacity-80">:{meas.type}</span>
               </span>
+              <button type="button" aria-label={`${t('models.allowExploratory')} ${meas.name}`} onClick={() => handleToggleMeasurePolicy(meas.name, 'allowExploratory')} className={`px-1 py-0.5 rounded text-[9px] ${meas.allowExploratory ? 'bg-[var(--sl-accent)] text-white' : 'text-[var(--sl-ink-muted)]'}`}>{t('models.allowExploratory')}</button>
+              <button type="button" aria-label={`${t('models.badgeNonAdditive')} ${meas.name}`} onClick={() => handleToggleMeasurePolicy(meas.name, 'nonAdditive')} className={`px-1 py-0.5 rounded text-[9px] ${meas.nonAdditive ? 'bg-[var(--sl-amber)] text-white' : 'text-[var(--sl-ink-muted)]'}`}>{t('models.badgeNonAdditive')}</button>
               <button
                 type="button"
                 aria-label={`${t('common.delete')} ${meas.name}`}
@@ -535,6 +573,27 @@ export function EntityEditor({
             <span>{t('playground.dslAddItem')}</span>
           </button>
         </div>
+      </section>
+
+      {/* Exploratory Query Policy */}
+      <section className="space-y-2 pt-2 border-t border-[var(--sl-border)]" data-testid="entity-exploratory-policy">
+        <label className="flex items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-[var(--sl-ink)]">{t('models.exploratoryEntityEnabled')}</span>
+          <input aria-label={t('models.exploratoryEntityEnabled')} type="checkbox" checked={exploratoryEnabled} onChange={(e) => { setExploratoryEnabled(e.target.checked); saveExploratory(e.target.checked); }} />
+        </label>
+        <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">{t('models.mandatoryFiltersLabel')}</div>
+        {mandatoryFilters.map((filter, index) => (
+          <div key={mandatoryFilterKeys[index]} className="grid grid-cols-[1fr_1fr_70px_1fr_28px] gap-1">
+            <input aria-label={`${t('models.mandatoryFilterName')} ${index + 1}`} value={filter.name} onChange={(e) => updateMandatoryFilter(index, { name: e.target.value })} onBlur={() => saveExploratory()} placeholder={t('models.mandatoryFilterName')} className="min-w-0 px-1.5 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-[10px]" />
+            <select aria-label={`${t('models.mandatoryFilterField')} ${index + 1}`} value={filter.field} onChange={(e) => { updateMandatoryFilter(index, { field: e.target.value }); const next = mandatoryFilters.map((item, i) => i === index ? { ...item, field: e.target.value } : item); saveExploratory(exploratoryEnabled, next); }} className="min-w-0 px-1 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-[10px]">
+              <option value="">{t('models.relSelectColumn')}</option>{dimensions.map((dim) => <option key={dim.name} value={dim.name}>{dim.name}</option>)}
+            </select>
+            <select aria-label={`${t('models.mandatoryFilterOperator')} ${index + 1}`} value={filter.operator} onChange={(e) => { updateMandatoryFilter(index, { operator: e.target.value }); const next = mandatoryFilters.map((item, i) => i === index ? { ...item, operator: e.target.value } : item); saveExploratory(exploratoryEnabled, next); }} className="px-1 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-[10px]"><option value="eq">eq</option><option value="neq">neq</option><option value="in">in</option><option value="not_in">not_in</option></select>
+            <input aria-label={`${t('models.mandatoryFilterValue')} ${index + 1}`} value={typeof filter.value === 'string' ? filter.value : JSON.stringify(filter.value)} onChange={(e) => updateMandatoryFilter(index, { value: parseMandatoryFilterValue(e.target.value) })} onBlur={() => saveExploratory()} placeholder={t('models.mandatoryFilterValue')} className="min-w-0 px-1.5 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-[10px] font-mono" />
+            <button type="button" aria-label={`${t('common.delete')} ${filter.name}`} onClick={() => { const next = mandatoryFilters.filter((_, i) => i !== index); setMandatoryFilters(next); setMandatoryFilterKeys((keys) => keys.filter((_, i) => i !== index)); saveExploratory(exploratoryEnabled, next); }} className="text-[var(--sl-crimson)]"><Trash2 className="w-3 h-3" /></button>
+          </div>
+        ))}
+        <button type="button" onClick={() => { setMandatoryFilters((prev) => [...prev, { name: '', field: '', operator: 'eq', value: '' }]); setMandatoryFilterKeys((keys) => [...keys, `${entity.name}-new-${mandatoryFilterKeySeed.current++}`]); }} className="text-[11px] font-semibold text-[var(--sl-accent)]">+ {t('models.addMandatoryFilter')}</button>
       </section>
 
       {/* Relationships List */}

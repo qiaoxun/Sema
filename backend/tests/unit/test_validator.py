@@ -763,3 +763,204 @@ def test_val_012_cross_domain_imports_integrity(tmp_path: Path) -> None:
     )
     _assert_error(result, "VAL-012", _line_of(yaml_text, "- domain: missing_domain"))
     _assert_error(result, "VAL-012", _line_of(yaml_text, "target_entity: core_crm.no_such_entity"))
+
+
+def test_exploratory_mandatory_filter_requires_known_entity_field() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "order_id",
+                    "exploratory": {
+                        "mandatory_filters": [
+                            {"name": "bad", "field": "missing", "operator": "eq", "value": 0}
+                        ]
+                    },
+                    "dimensions": [{"name": "is_test", "column": "is_test", "type": "integer"}],
+                }
+            ],
+        }
+    )
+
+    result = StaticModelValidator().validate(bundle)
+    assert any(issue.rule_id == "VAL-013" and "missing" in issue.message for issue in result.errors)
+
+
+
+def test_exploratory_mandatory_filter_cannot_target_a_measure() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "id",
+                    "exploratory": {
+                        "mandatory_filters": [
+                            {"name": "bad", "field": "amount", "operator": "eq", "value": 0}
+                        ]
+                    },
+                    "measures": [{"name": "amount", "column": "amount", "type": "decimal"}],
+                    "dimensions": [{"name": "id", "column": "id", "type": "integer"}],
+                }
+            ],
+        }
+    )
+
+    result = StaticModelValidator().validate(bundle)
+    assert any(
+        issue.rule_id == "VAL-013" and "unknown semantic dimension 'amount'" in issue.message
+        for issue in result.errors
+    )
+
+
+def test_exploratory_mandatory_filter_requires_value_compatible_with_field_type() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "order_id",
+                    "exploratory": {
+                        "mandatory_filters": [
+                            {"name": "bad", "field": "is_test", "operator": "eq", "value": "yes"}
+                        ]
+                    },
+                    "dimensions": [{"name": "is_test", "column": "is_test", "type": "integer"}],
+                }
+            ],
+        }
+    )
+
+    result = StaticModelValidator().validate(bundle)
+    assert any(issue.rule_id == "VAL-013" and "incompatible" in issue.message for issue in result.errors)
+
+
+def test_exploratory_platform_caps_allow_the_exact_boundary() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "exploratory_queries": dict(validator_module.PLATFORM_EXPLORATORY_LIMITS),
+        }
+    )
+
+    result = StaticModelValidator().validate(bundle)
+    assert not [issue for issue in result.errors if issue.rule_id == "VAL-013"]
+
+
+def test_exploratory_platform_caps_reject_values_above_the_boundary() -> None:
+    caps = validator_module.PLATFORM_EXPLORATORY_LIMITS
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "exploratory_queries": {name: cap + 1 for name, cap in caps.items()},
+        }
+    )
+
+    result = StaticModelValidator().validate(bundle)
+    cap_errors = [issue for issue in result.errors if issue.rule_id == "VAL-013"]
+    assert len(cap_errors) == len(caps)
+
+
+def test_exploratory_mandatory_filters_accept_valid_temporal_values() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "order_id",
+                    "exploratory": {
+                        "mandatory_filters": [
+                            {"name": "date", "field": "order_date", "operator": "eq", "value": "2026-02-28"},
+                            {
+                                "name": "datetime",
+                                "field": "created_at",
+                                "operator": "in",
+                                "value": ["2026-02-28T09:00:00", "2026-02-28T10:00:00"],
+                            },
+                            {
+                                "name": "timestamptz",
+                                "field": "updated_at",
+                                "operator": "between",
+                                "value": ["2026-02-28T09:00:00Z", "2026-02-28T10:00:00+00:00"],
+                            },
+                        ]
+                    },
+                    "dimensions": [
+                        {"name": "order_date", "column": "order_date", "type": "date"},
+                        {"name": "created_at", "column": "created_at", "type": "datetime"},
+                        {"name": "updated_at", "column": "updated_at", "type": "timestamptz"},
+                    ],
+                }
+            ],
+        }
+    )
+
+    result = StaticModelValidator().validate(bundle)
+    assert not [issue for issue in result.errors if issue.rule_id == "VAL-013"]
+
+
+def test_exploratory_mandatory_filters_reject_malformed_temporal_list_and_null_values() -> None:
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1.0",
+            "domain": "sales",
+            "datasource": "analytics",
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "order_id",
+                    "exploratory": {
+                        "mandatory_filters": [
+                            {"name": "bad-date", "field": "order_date", "operator": "eq", "value": "2026-02-30"},
+                            {
+                                "name": "bad-datetime-list",
+                                "field": "created_at",
+                                "operator": "in",
+                                "value": ["2026-02-28T09:00:00", "not-a-datetime"],
+                            },
+                            {
+                                "name": "date-only-datetime",
+                                "field": "created_at",
+                                "operator": "eq",
+                                "value": "2026-02-28",
+                            },
+                            {
+                                "name": "bad-timestamptz-range",
+                                "field": "updated_at",
+                                "operator": "between",
+                                "value": ["2026-02-28T09:00:00Z", "2026-02-28T10:00:00"],
+                            },
+                            {"name": "not-a-list", "field": "order_date", "operator": "in", "value": "2026-02-28"},
+                            {"name": "empty-list", "field": "order_date", "operator": "not_in", "value": []},
+                            {"name": "bad-null", "field": "order_date", "operator": "is_null", "value": "unexpected"},
+                        ]
+                    },
+                    "dimensions": [
+                        {"name": "order_date", "column": "order_date", "type": "date"},
+                        {"name": "created_at", "column": "created_at", "type": "datetime"},
+                        {"name": "updated_at", "column": "updated_at", "type": "timestamptz"},
+                    ],
+                }
+            ],
+        }
+    )
+
+    result = StaticModelValidator().validate(bundle)
+    assert len([issue for issue in result.errors if issue.rule_id == "VAL-013"]) == 7

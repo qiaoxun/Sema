@@ -590,6 +590,13 @@ def create_mcp_server(
         )
 
     @mcp.tool()
+    async def execute_exploratory_query(dsl: dict[str, Any]) -> dict[str, Any]:
+        """Compile and execute an explicitly unverified aggregate query."""
+        return await _run_tool(
+            lambda svc, caller: svc.execute_exploratory_query(dsl, caller)
+        )
+
+    @mcp.tool()
     async def explain_query_lineage(query_id: str) -> dict[str, Any]:
         """Return physical tables, formulas, applied filters, and SQL for a past query_id (P1)."""
         return await _run_tool(

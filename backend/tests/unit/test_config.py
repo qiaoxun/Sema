@@ -23,6 +23,26 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
 
 
+def test_settings_defaults_exploratory_query_roles_to_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SL_META_DB_DSN", "postgresql://sl:sl@localhost:5432/sl_meta")
+    monkeypatch.setenv("SL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+    monkeypatch.delenv("SL_EXPLORATORY_QUERY_ROLES", raising=False)
+
+    assert Settings().exploratory_query_roles == ()
+
+
+def test_settings_parses_exploratory_query_roles_from_csv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SL_META_DB_DSN", "postgresql://sl:sl@localhost:5432/sl_meta")
+    monkeypatch.setenv("SL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+    monkeypatch.setenv("SL_EXPLORATORY_QUERY_ROLES", "explorer, analyst")
+
+    assert Settings().exploratory_query_roles == ("explorer", "analyst")
+
+
 def test_settings_rejects_empty_db_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SL_META_DB_DSN", raising=False)
     monkeypatch.setenv("SL_MASTER_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")

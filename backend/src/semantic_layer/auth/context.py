@@ -43,6 +43,7 @@ class CallerContext(BaseModel):
     roles: tuple[str, ...] = ()
     org_scopes: tuple[str, ...] = ()
     allow_unbounded_partition_scan: bool = False
+    can_execute_exploratory_query: bool = False
     can_view_compiled_sql: bool = True
     trace_id: str = Field(min_length=1)
     auth_type: str | None = None
@@ -109,6 +110,9 @@ def derive_capabilities(roles: tuple[str, ...], settings: Settings) -> dict[str,
     role_set = set(roles)
     return {
         "allow_unbounded_partition_scan": bool(role_set & set(settings.unbounded_scan_roles)),
+        "can_execute_exploratory_query": bool(
+            role_set & set(settings.exploratory_query_roles)
+        ),
         "can_view_compiled_sql": not bool(role_set & set(settings.hide_sql_roles)),
     }
 

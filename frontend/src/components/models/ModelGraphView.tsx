@@ -506,6 +506,7 @@ function ModelGraphCanvasInner({
           partitionDimension: null,
           partitionFormat: null,
           caveats: [],
+          exploratory: { enabled: false, mandatoryFilters: [] },
           dimensions: [],
           measures: [],
           relationships: [],

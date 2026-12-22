@@ -9,12 +9,18 @@ from typing import Any
 from semantic_layer.auth.context import CallerContext
 from semantic_layer.domain.dsl_schema import DSLValidationError, SelfHealingError
 from semantic_layer.domain.ir import DomainIR, EdgeIR, EntityIR, MetricIR
+from semantic_layer.domain.validator import PLATFORM_EXPLORATORY_LIMITS
 from semantic_layer.domain.yaml_schema import DimensionDef
 from semantic_layer.retrieval.models import (
     DimensionDetailModel,
     DomainSummaryModel,
     EntityDetailModel,
     EnumPreviewItem,
+    ExploratoryDimensionCapabilityModel,
+    ExploratoryDomainCapabilityModel,
+    ExploratoryEntityCapabilityModel,
+    ExploratoryMeasureCapabilityModel,
+    ExploratoryMetadataModel,
     GetModelDetailsRequest,
     GetModelDetailsResponse,
     MetricDetailModel,
@@ -26,6 +32,30 @@ from semantic_layer.storage.ir_cache import DomainIRCache, DomainSnapshot
 _SAFE_CARDINALITIES = frozenset({"one_to_one", "many_to_one"})
 _DATE_GRANULARITIES = ["day", "week", "month", "quarter", "year"]
 _DATETIME_GRANULARITIES = ["hour", "day", "week", "month", "quarter", "year"]
+_REQUEST_EXPLORATORY_LIMITS = {
+    "max_aggregations": 20,
+    "max_dimensions": 20,
+    "max_filters": 50,
+    "max_aggregation_filters": 20,
+    "max_having": 20,
+    "max_limit": 5_000,
+}
+_DIMENSION_FUNCTIONS = ["group_by", "filter", "count_non_null", "count_distinct"]
+_MEASURE_BASE_FUNCTIONS = ["count_non_null", "count_distinct"]
+_NUMERIC_MEASURE_TYPES = frozenset({"integer", "decimal"})
+_COMPARABLE_MEASURE_TYPES = frozenset(
+    {"integer", "decimal", "date", "datetime", "timestamptz", "string"}
+)
+
+
+def _measure_functions(measure: Any) -> list[str]:
+    """Return only aggregations the exploratory validator can authorize."""
+    functions = list(_MEASURE_BASE_FUNCTIONS)
+    if measure.type in _NUMERIC_MEASURE_TYPES and not measure.non_additive:
+        functions.extend(("sum", "avg"))
+    if measure.type in _COMPARABLE_MEASURE_TYPES:
+        functions.extend(("min", "max"))
+    return functions
 
 
 def raise_validation_error(
@@ -324,8 +354,74 @@ def _build_metric_detail(metric: MetricIR) -> MetricDetailModel:
     )
 
 
+def _build_exploratory_metadata(
+    domain_irs: Iterable[DomainIR], caller: CallerContext
+) -> ExploratoryMetadataModel | None:
+    """Expose advisory capabilities only when the caller passes published policy checks."""
+    if not caller.can_execute_exploratory_query:
+        return None
+
+    domains: list[ExploratoryDomainCapabilityModel] = []
+    for domain_ir in domain_irs:
+        policy = domain_ir.exploratory_queries
+        if not policy.enabled:
+            continue
+        if policy.allowed_roles and not set(caller.roles).intersection(policy.allowed_roles):
+            continue
+
+        entities: list[ExploratoryEntityCapabilityModel] = []
+        for entity in domain_ir.entities.values():
+            if not entity.exploratory.enabled:
+                continue
+            dimensions = [
+                ExploratoryDimensionCapabilityModel(
+                    name=dimension.name,
+                    type=dimension.type,
+                    functions=[
+                        *_DIMENSION_FUNCTIONS,
+                        *(["time"] if dimension.type in {"date", "datetime", "timestamptz"} else []),
+                    ],
+                )
+                for dimension in entity.dimensions.values()
+                if not dimension.hidden and dimension.sensitivity is None
+            ]
+            measures = [
+                ExploratoryMeasureCapabilityModel(
+                    name=measure.name,
+                    type=measure.type,
+                    functions=_measure_functions(measure),
+                )
+                for measure in entity.measures.values()
+                if measure.allow_exploratory
+            ]
+            entities.append(
+                ExploratoryEntityCapabilityModel(
+                    name=entity.name,
+                    dimensions=dimensions,
+                    measures=measures,
+                )
+            )
+
+        limits = {
+            name: min(
+                PLATFORM_EXPLORATORY_LIMITS[name],
+                _REQUEST_EXPLORATORY_LIMITS.get(name, PLATFORM_EXPLORATORY_LIMITS[name]),
+                getattr(policy, name) or PLATFORM_EXPLORATORY_LIMITS[name],
+            )
+            for name in PLATFORM_EXPLORATORY_LIMITS
+        }
+        domains.append(
+            ExploratoryDomainCapabilityModel(
+                domain=domain_ir.domain,
+                entities=entities,
+                limits=limits,
+            )
+        )
+
+    return ExploratoryMetadataModel(domains=domains) if domains else None
+
+
 class ModelDetailsService:
-    """Tenant-scoped semantic model introspection service for get_model_details."""
 
     def __init__(
         self,
@@ -483,6 +579,7 @@ class ModelDetailsService:
             bounded_irs = visible_irs[: self._max_overview_domains]
             return GetModelDetailsResponse(
                 domains=[self._summarize_domain(ir, bounded=True) for ir in bounded_irs],
+                exploratory=_build_exploratory_metadata(bounded_irs, caller),
             )
 
         entities, entity_domains = self._resolve_entities(entity_names, visible_irs, caller)
@@ -499,6 +596,7 @@ class ModelDetailsService:
             ],
             entities=entities,
             metrics=metrics,
+            exploratory=_build_exploratory_metadata(domain_map.values(), caller),
         )
 
 

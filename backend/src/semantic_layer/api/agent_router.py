@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -12,6 +12,7 @@ from semantic_layer.api.mcp_server import redact_sql_response
 from semantic_layer.auth.context import CallerContext, require_caller_context
 from semantic_layer.domain.dsl_schema import SemanticQueryDSL
 from semantic_layer.retrieval.models import (
+    ExecuteExploratoryQueryResponse,
     ExecuteSemanticQueryResponse,
     ExplainQueryLineageRequest,
     ExplainQueryLineageResponse,
@@ -148,6 +149,35 @@ async def execute_semantic_query(
         response,
         caller,
         lambda svc: svc.execute_semantic_query(dsl, caller),
+    )
+
+
+@router.post(
+    "/tools/execute_exploratory_query",
+    response_model=ExecuteExploratoryQueryResponse,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": {"type": "object"}}},
+        }
+    },
+)
+async def execute_exploratory_query(
+    request: Request,
+    response: Response,
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+) -> Any:
+    """Compile and execute an explicitly unverified aggregate query from raw JSON."""
+    try:
+        raw_body = await request.json()
+    except ValueError:
+        raw_body = {}
+    raw_payload = dict(raw_body) if isinstance(raw_body, Mapping) else {}
+    return await _invoke_agent_tool(
+        request,
+        response,
+        caller,
+        lambda svc: svc.execute_exploratory_query(raw_payload, caller),
     )
 
 

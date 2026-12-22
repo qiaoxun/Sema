@@ -55,6 +55,7 @@ flowchart LR
   - Role-based compiled SQL redaction (`SL_HIDE_SQL_ROLES`) across both REST and MCP responses.
 - **Hybrid Semantic Asset Retrieval:** Combines `pgvector` HNSW vector similarity with `jieba`-tokenized PostgreSQL `tsvector` BM25 via Reciprocal Rank Fusion (RRF), backed by a pluggable OpenAI-compatible embedding client with timeout, circuit breaker, and LRU caching. Includes two-tier `lookup_dimension_values` resolution with RLS enforcement.
 - **Dual-Protocol Agent Tooling:** Full parity between the Streamable HTTP MCP endpoint (`/mcp`), the `semantic-layer-mcp` stdio server (`proxy` or `local` mode), and OpenAPI REST routes (`/api/v1/agent/tools/*`).
+  - Exploratory aggregation is a separately authorized, opt-in tool. It accepts only published-model fields and server-derived capabilities, enforces RLS, mandatory filters, partition and execution limits, and labels every dry-run or result **UNVERIFIED**. It never substitutes for a governed metric.
 - **Web Management Console (`frontend/`):** React 19 + TypeScript + Vite + Tailwind CSS v4 SPA featuring:
   - Overview dashboard
   - Data Sources management & physical schema snapshot explorer
@@ -178,7 +179,7 @@ The Vite dev server runs on `http://localhost:5173` and proxies `/api`, `/mcp`, 
 
 ## Agent Tools & MCP Integration
 
-All five PRD tools are exposed with identical contracts via Streamable HTTP MCP (`/mcp`), `semantic-layer-mcp` stdio, and REST (`POST /api/v1/agent/tools/<tool>`):
+All six PRD tools are exposed with identical contracts via Streamable HTTP MCP (`/mcp`), `semantic-layer-mcp` stdio, and REST (`POST /api/v1/agent/tools/<tool>`):
 
 | Tool | Purpose |
 | --- | --- |
@@ -186,7 +187,14 @@ All five PRD tools are exposed with identical contracts via Streamable HTTP MCP 
 | `get_model_details` | Retrieve dimensions, role-qualified relationships, metrics, and caveats |
 | `lookup_dimension_values` | Resolve spoken aliases to physical warehouse values (two-tier with RLS) |
 | `execute_semantic_query` | Compile and execute a deterministic `SemanticQueryDSL` query (supports `dry_run: true`) |
+| `execute_exploratory_query` | Run an explicitly authorized, published-model aggregation; all results are returned as `UNVERIFIED` and support `dry_run: true` |
 | `explain_query_lineage` | Reserved P1 endpoint; returns `501 FEATURE_NOT_AVAILABLE` in V1.0 (use `lineage_summary` from `execute_semantic_query`) |
+
+### Exploratory-query governance
+
+Exploration is denied by default. An administrator must configure `SL_EXPLORATORY_QUERY_ROLES` and publish a domain with `exploratory_queries.enabled: true`, matching `allowed_roles`, enabled entities, and individually enabled measures (`allow_exploratory: true`). Discovery returns only the authorized capability metadata. Hidden and sensitive fields are excluded from both discovery and execution.
+
+The service validates the root entity, aggregation functions, dimensions, filters, joins, and limits against that published server model. It injects entity RLS and mandatory filters, applies the usual partition, read-only, timeout, cancellation, and `limit + 1` truncation protections to dry runs and executions, and writes one sanitized audit event per attempt. Treat the response as an ad hoc calculation, not a certified metric.
 
 ### Stdio MCP Server (`semantic-layer-mcp`)
 
@@ -203,7 +211,7 @@ For production agents connecting over HTTP, generate a revocable agent-scoped MC
 
 - **Health & Observability:** `GET /healthz`, `GET /readyz`, `GET /metrics`
 - **Auth (`/api/v1/auth`):** `GET /me`, `POST /login`, `POST /change-password`
-- **Agent Tools (`/api/v1/agent`):** `GET /ping`, `POST /tools/search_semantic_assets`, `POST /tools/get_model_details`, `POST /tools/lookup_dimension_values`, `POST /tools/execute_semantic_query`, `POST /tools/explain_query_lineage`
+- **Agent Tools (`/api/v1/agent`):** `GET /ping`, `POST /tools/search_semantic_assets`, `POST /tools/get_model_details`, `POST /tools/lookup_dimension_values`, `POST /tools/execute_semantic_query`, `POST /tools/execute_exploratory_query`, `POST /tools/explain_query_lineage`
 - **Admin (`/api/v1/admin`):**
   - DataSources: `GET/POST /datasources`, `PUT/DELETE /datasources/{id}`, `POST /datasources/{id}/test`, `POST /datasources/{id}/crawl`, `GET /datasources/{id}/snapshots`
   - Models: `GET /models`, `GET /models/{domain}/versions`, `POST /models/{domain}/validate`, `POST|PUT /models/{domain}/publish`, `GET /models/{domain}/export`
@@ -322,6 +330,7 @@ All backend configuration is loaded from `SL_*` environment variables (or `.env`
 | `SL_DEVELOPMENT_MODE` | No | `false` | Enables development bootstrap password check relaxation |
 | `SL_BOOTSTRAP_ADMIN_USERNAME` / `_PASSWORD` | No | — | Optional bootstrap admin account seeded at startup |
 | `SL_ADMIN_ROLES` / `SL_PLATFORM_ADMIN_ROLES` | No | `admin,semantic_admin` / `platform_admin` | Role names granting admin / platform-admin access |
+| `SL_EXPLORATORY_QUERY_ROLES` | No | — | Roles eligible to request published-model exploratory aggregations; domain and entity policy must also opt in |
 | `SL_HIDE_SQL_ROLES` / `SL_UNBOUNDED_SCAN_ROLES` | No | — | Roles with SQL redaction or partition-scan bypass |
 | `SL_CORS_ALLOWED_ORIGINS` | No | `localhost:5173, 127.0.0.1:5173, localhost:3000` | Allowed CORS origins |
 | `SL_EMBED_BASE_URL` / `SL_EMBED_MODEL` / `SL_EMBED_API_KEY` | No | `http://localhost:8080/v1` / `BAAI/bge-m3` | OpenAI-compatible embedding service for hybrid search |

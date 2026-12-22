@@ -532,7 +532,7 @@ async def _build_agent_service(adapter: AsyncSQLAdapter, sink: _CapturingAuditSi
 
 
 @pytest.mark.asyncio
-async def test_execute_semantic_query_populates_audit_compiled_sql_on_success_and_post_compile_error() -> None:
+async def test_execute_semantic_query_omits_audit_compiled_sql_on_success_and_post_compile_error() -> None:
     dsl = {
         "domain": "sales",
         "metrics": ["valid_gmv"],
@@ -544,18 +544,17 @@ async def test_execute_semantic_query_populates_audit_compiled_sql_on_success_an
     }
     caller = _caller(roles=("analyst",), can_view_compiled_sql=False)
 
-    # Success case: AuditEvent records compiled_sql even when caller cannot view compiled SQL
+    # General audit events must not retain compiled SQL, even after a successful query.
     ok_sink = _CapturingAuditSink()
     ok_svc = await _build_agent_service(_FakeAdapter(rows=[{"valid_gmv": 100}]), ok_sink)
     resp = await ok_svc.execute_semantic_query(dsl, caller)
     assert resp.lineage_summary.compiled_sql is None
     assert len(ok_sink.events) == 1
     assert ok_sink.events[0].status == "success"
-    assert ok_sink.events[0].compiled_sql is not None
-    assert "SELECT" in ok_sink.events[0].compiled_sql
+    assert ok_sink.events[0].compiled_sql is None
     assert ok_sink.events[0].datasource == "prod_pg"
 
-    # Post-compile timeout case: AuditEvent still captures compiled_sql
+    # A post-compile execution failure must not cause SQL to enter the audit event.
     timeout_sink = _CapturingAuditSink()
     timeout_svc = await _build_agent_service(
         _FakeAdapter(error=QueryTimeoutError("statement timeout")),
@@ -566,8 +565,7 @@ async def test_execute_semantic_query_populates_audit_compiled_sql_on_success_an
     assert exc_info.value.error_code == "QUERY_TIMEOUT"
     assert len(timeout_sink.events) == 1
     assert timeout_sink.events[0].status == "timeout"
-    assert timeout_sink.events[0].compiled_sql is not None
-    assert "SELECT" in timeout_sink.events[0].compiled_sql
+    assert timeout_sink.events[0].compiled_sql is None
 
 
 # ---------------------------------------------------------------------------

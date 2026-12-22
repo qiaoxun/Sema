@@ -24,6 +24,8 @@ from semantic_layer.domain.yaml_schema import (
     DimensionDef,
     DomainBundle,
     EntityDef,
+    EntityExploratoryPolicy,
+    ExploratoryQueryPolicy,
     MeasureDef,
     MetricDef,
     PartitionConfig,
@@ -48,6 +50,7 @@ from semantic_layer.retrieval.search import (
     SemanticAssetStore,
 )
 from semantic_layer.service import AgentServiceError, AgentToolService
+from semantic_layer.service.agent_service import AuditEvent, AuditSink
 from semantic_layer.storage.ir_cache import DomainIRCache, DomainSnapshot
 
 JWT_SECRET = "p" * 32
@@ -57,6 +60,7 @@ TOOL_NAMES = (
     "get_model_details",
     "lookup_dimension_values",
     "execute_semantic_query",
+    "execute_exploratory_query",
     "explain_query_lineage",
 )
 
@@ -68,6 +72,7 @@ def _settings() -> Settings:
         jwt_secret=JWT_SECRET,
         mcp_allowed_hosts=["test", "test:*"],
         hide_sql_roles=("no_sql",),
+        exploratory_query_roles=("analyst",),
     )
 
 
@@ -155,6 +160,7 @@ def _sales_bundle() -> DomainBundle:
         display_name="Sales Analytics",
         datasource="warehouse_pg",
         timezone="UTC",
+        exploratory_queries=ExploratoryQueryPolicy(enabled=True, allowed_roles=["analyst"]),
         entities=[
             EntityDef(
                 name="sales_order",
@@ -171,6 +177,7 @@ def _sales_bundle() -> DomainBundle:
                 ),
                 primary_key="id",
                 default_time_dimension="order_date",
+                exploratory=EntityExploratoryPolicy(enabled=True),
                 rls_policies=[
                     RLSPolicy(
                         name="tenant_scope",
@@ -200,7 +207,9 @@ def _sales_bundle() -> DomainBundle:
                     ),
                 ],
                 measures=[
-                    MeasureDef(name="amount", column="amount", type="decimal"),
+                    MeasureDef(
+                        name="amount", column="amount", type="decimal", allow_exploratory=True
+                    ),
                 ],
             )
         ],
@@ -243,10 +252,19 @@ def _restricted_bundle() -> DomainBundle:
     )
 
 
+class _RecordingAudit(AuditSink):
+    def __init__(self) -> None:
+        self.events: list[AuditEvent] = []
+
+    async def record(self, event: AuditEvent) -> None:
+        self.events.append(event)
+
+
 async def _build_service(
     *,
     adapter: AsyncSQLAdapter | None = None,
     rate_limiter: InMemoryRateLimiter | None = None,
+    audit_sink: AuditSink | None = None,
 ) -> AgentToolService:
     sales_ir = build_domain_ir(_sales_bundle(), tenant_id="tenant-a")
     restricted_ir = build_domain_ir(_restricted_bundle(), tenant_id="tenant-other")
@@ -312,6 +330,7 @@ async def _build_service(
         compute_executor=ComputeExecutor(max_workers=2),
         query_executor=QueryExecutor(),
         adapter_resolver=resolver,
+        audit_sink=audit_sink,
     )
 
 
@@ -364,6 +383,29 @@ def _extract_mcp_result_payload(rpc_body: dict[str, Any]) -> tuple[bool, dict[st
     if text.startswith("Error executing tool "):
         _, text = text.split(": ", 1)
     return is_error, json.loads(text)
+
+def _exploratory_dsl(*, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "domain": "sales",
+        "root_entity": "sales_order",
+        "purpose": {
+            "user_question": "What is order value by status?",
+            "reason": "No governed metric answers this breakdown.",
+            "considered_metrics": ["valid_gmv"],
+        },
+        "aggregations": [
+            {"function": "sum", "field": "sales_order.amount", "alias": "total_amount"}
+        ],
+        "dimensions": ["sales_order.status"],
+        "time_dimension": {
+            "name": "sales_order.order_date",
+            "date_range": ["2026-01-01", "2026-01-07"],
+        },
+        "limit": 10,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
 
 
 @pytest.mark.asyncio
@@ -427,6 +469,7 @@ async def test_rest_tools_require_auth_and_return_503_when_service_missing() -> 
             "get_model_details": {},
             "lookup_dimension_values": {"entity": "sales_order", "dimension": "status", "keyword": "paid"},
             "execute_semantic_query": {"dsl": {"metrics": ["valid_gmv"], "dry_run": True}},
+            "execute_exploratory_query": _exploratory_dsl(),
             "explain_query_lineage": {"query_id": "qry_1"},
         }
         for tool_name, body in bodies.items():
@@ -454,7 +497,7 @@ async def test_rest_and_mcp_parity_for_all_five_tools_and_sql_redaction() -> Non
         headers_admin = {"Accept": "application/json, text/event-stream", **_auth_header()}
         headers_restricted = {
             "Accept": "application/json, text/event-stream",
-            **_auth_header(roles=["no_sql"]),
+            **_auth_header(roles=["analyst", "no_sql"]),
         }
 
         tool_calls: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
@@ -526,6 +569,63 @@ async def test_rest_and_mcp_parity_for_all_five_tools_and_sql_redaction() -> Non
         )
         assert "SELECT" not in rest_hidden.text
         assert "SELECT" not in mcp_hidden.text
+
+
+@pytest.mark.asyncio
+async def test_exploratory_query_rest_and_mcp_parity_raw_mapping_and_redaction() -> None:
+    service = await _build_service()
+    app = main_module.create_app(settings=_settings(), agent_service=service)
+    payload = _exploratory_dsl()
+
+    async with _mcp_client(app) as client:
+        headers = {"Accept": "application/json, text/event-stream", **_auth_header()}
+        rest = await client.post(
+            "/api/v1/agent/tools/execute_exploratory_query", json=payload, headers=headers
+        )
+        mcp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "execute_exploratory_query", "arguments": {"dsl": payload}},
+            },
+            headers=headers,
+        )
+        hidden = await client.post(
+            "/api/v1/agent/tools/execute_exploratory_query",
+            json=payload,
+            headers={"Accept": "application/json, text/event-stream", **_auth_header(roles=["analyst", "no_sql"])},
+        )
+
+    assert rest.status_code == mcp.status_code == hidden.status_code == 200
+    is_error, mcp_payload = _extract_mcp_result_payload(_parse_mcp_rpc_response(mcp))
+    assert is_error is False
+    assert rest.json()["rows"] == mcp_payload["rows"] == [{"valid_gmv": 120.5}]
+    assert rest.json()["lineage_summary"]["compiled_sql"]
+    assert hidden.json()["lineage_summary"]["compiled_sql"] == "[redacted]"
+    assert "SELECT" not in hidden.text
+
+
+@pytest.mark.asyncio
+async def test_exploratory_query_protocol_errors_are_sanitized_and_audited_once() -> None:
+    audit = _RecordingAudit()
+    service = await _build_service(audit_sink=audit)
+    app = main_module.create_app(settings=_settings(), agent_service=service)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/agent/tools/execute_exploratory_query",
+            json=_exploratory_dsl(extra={"sql": "SELECT secret FROM credentials"}),
+            headers={"X-Trace-Id": "tr_exploratory_api", **_auth_header(roles=["analyst", "no_sql"])},
+        )
+
+    assert response.status_code == 422
+    assert response.headers["X-Trace-Id"] == "tr_exploratory_api"
+    assert response.json()["error_code"] == "INVALID_EXPLORATORY_DSL"
+    assert "SELECT secret" not in response.text
+    assert len(audit.events) == 1
+    assert audit.events[0].tool_name == "execute_exploratory_query"
 
 
 @pytest.mark.asyncio
@@ -673,7 +773,7 @@ async def test_rest_and_mcp_timeout_and_error_sql_redaction() -> None:
     async with _mcp_client(app_leak) as client:
         hidden_headers = {
             "Accept": "application/json, text/event-stream",
-            **_auth_header(roles=["no_sql"]),
+            **_auth_header(roles=["analyst", "no_sql"]),
         }
         rest_err = await client.post(
             "/api/v1/agent/tools/explain_query_lineage",
@@ -777,6 +877,11 @@ async def test_stdio_local_and_proxy_end_to_end_parity() -> None:
     }
     _, local_exec = await local_mcp.call_tool("execute_semantic_query", {"dsl": dsl})
     assert local_exec["rows"] == [{"valid_gmv": 120.5}]
+
+    _, local_exploratory = await local_mcp.call_tool(
+        "execute_exploratory_query", {"dsl": _exploratory_dsl()}
+    )
+    assert local_exploratory["rows"] == [{"valid_gmv": 120.5}]
 
     with pytest.raises(ToolError, match="FEATURE_NOT_AVAILABLE"):
         await local_mcp.call_tool("explain_query_lineage", {"query_id": "qry_1"})

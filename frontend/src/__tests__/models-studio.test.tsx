@@ -485,6 +485,13 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
     const entityEditor = await screen.findByTestId('entity-editor');
     expect(entityEditor).toHaveTextContent('orders');
 
+    // New mandatory-filter rows retain their DOM identity while their name changes.
+    await user.click(within(entityEditor).getByRole('button', { name: /Add mandatory filter/i }));
+    const mandatoryFilterName = within(entityEditor).getByLabelText('Name 1');
+    await user.type(mandatoryFilterName, 'exclude_test');
+    expect(mandatoryFilterName).toHaveValue('exclude_test');
+    expect(mandatoryFilterName).toHaveFocus();
+
     // Add a new dimension and toggle pii_mask
     await user.type(within(entityEditor).getByPlaceholderText(/New dimension/i), 'sales_channel');
     await user.click(within(entityEditor).getAllByRole('button', { name: /^Add$/i })[0]);
@@ -800,5 +807,75 @@ describe('ModelsStudioPage & YAML Modeling Utilities', () => {
     });
 
     expect(await screen.findByTestId('graph-entity-node-dim_products')).toBeInTheDocument();
+  });
+});
+
+describe('Exploratory policy YAML editing', () => {
+  it('parses restrictive defaults and persists domain, entity, and measure policies without removing legacy fields', async () => {
+    const {
+      parseDomainBundleYaml: parseBundle,
+      updateDomainMetadataInBundle,
+      upsertEntityInBundle,
+    } = await import('../lib/yamlParser');
+
+    const files = {
+      'domain.yaml': `version: '1.0'
+domain: commerce
+datasource: pg_analytics
+custom_domain_key: preserve-me
+entities:
+  - name: orders
+    primary_key: order_id
+    dimensions:
+      - name: order_id
+        column: order_id
+        type: string
+    measures:
+      - name: amount
+        column: amount
+        type: decimal
+        legacy_measure_key: preserve-me
+`,
+    };
+    const defaults = parseBundle(files);
+    expect(defaults.exploratory).toMatchObject({ enabled: false, allowedRoles: [] });
+    expect(defaults.entities[0].exploratory).toMatchObject({ enabled: false, mandatoryFilters: [] });
+    expect(defaults.entities[0].measures[0]).toMatchObject({
+      allowExploratory: false,
+      nonAdditive: false,
+    });
+
+    const withDomainPolicy = updateDomainMetadataInBundle(files, {
+      exploratory: {
+        enabled: true,
+        allowedRoles: ['analyst'],
+        maxRangeDays: 31,
+        maxLimit: 500,
+      },
+    });
+    const withEntityPolicy = upsertEntityInBundle(withDomainPolicy, 'orders', {
+      primaryKey: 'order_id',
+      dimensions: [{ name: 'order_id', column: 'order_id', type: 'string' }],
+      measures: [{
+        name: 'amount', column: 'amount', type: 'decimal', allowExploratory: true, nonAdditive: true,
+      }],
+      exploratory: {
+        enabled: true,
+        mandatoryFilters: [{ name: 'exclude_test', field: 'is_test', operator: 'eq', value: false }],
+      },
+    });
+
+    expect(withEntityPolicy['domain.yaml']).toContain('custom_domain_key: preserve-me');
+    expect(withEntityPolicy['domain.yaml']).toContain('legacy_measure_key: preserve-me');
+    expect(parseBundle(withEntityPolicy)).toMatchObject({
+      exploratory: { enabled: true, allowedRoles: ['analyst'], maxRangeDays: 31, maxLimit: 500 },
+      entities: [{
+        exploratory: {
+          enabled: true,
+          mandatoryFilters: [{ name: 'exclude_test', field: 'is_test', operator: 'eq', value: false }],
+        },
+        measures: [{ name: 'amount', allowExploratory: true, nonAdditive: true }],
+      }],
+    });
   });
 });

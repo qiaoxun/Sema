@@ -65,6 +65,7 @@ const CALLER_ADMIN = {
   org_scopes: [],
   allow_unbounded_partition_scan: false,
   can_view_compiled_sql: true,
+  can_execute_exploratory_query: true,
   trace_id: 'trace-e2e-001',
   is_admin: true,
   is_platform_admin: false,
@@ -314,6 +315,20 @@ async function installApiMocks(page: Page) {
             description: 'Total net revenue',
           },
         ],
+        exploratory: {
+          domains: [
+            {
+              domain: 'commerce',
+              entities: [
+                {
+                  name: 'orders',
+                  dimensions: [{ name: 'region', type: 'string', functions: ['count_non_null', 'count_distinct'] }],
+                  measures: [{ name: 'net_amount', type: 'decimal', functions: ['sum', 'avg', 'min', 'max', 'count_non_null', 'count_distinct'] }],
+                },
+              ],
+            },
+          ],
+        },
       });
     }
 
@@ -329,6 +344,34 @@ async function installApiMocks(page: Page) {
             source: 'dictionary',
           },
         ],
+      });
+    }
+
+    if (pathname === '/api/v1/agent/tools/execute_exploratory_query' && method === 'POST') {
+      const payload = request.postDataJSON() as { dry_run?: boolean };
+      return fulfillJson(route, {
+        query_id: 'explore-e2e-001',
+        trace_id: 'trace-e2e-exploratory-001',
+        query_type: 'exploratory',
+        governance_status: 'unverified',
+        warning: 'Exploratory results are unverified.',
+        dry_run: Boolean(payload.dry_run),
+        normalized_query: {
+          domain: 'commerce', root_entity: 'orders', dimensions: ['orders.region'],
+          aggregations: [{ function: 'sum', field: 'orders.net_amount', alias: 'total', filters: [] }],
+          filters: [], having: [], order_by: [], limit: 10,
+        },
+        columns: [{ name: 'region', type: 'string', role: 'dimension' }, { name: 'total', type: 'decimal', role: 'metric' }],
+        rows: payload.dry_run ? [] : [{ region: 'EAST', total: 128500.5 }],
+        row_count: payload.dry_run ? 0 : 1,
+        is_truncated: false,
+        truncation_reason: null,
+        execution_time_ms: 17,
+        lineage_summary: {
+          datasource: 'pg_analytics', root_entity: 'orders', join_paths: [],
+          applied_filters: ["orders.is_test = false"], mandatory_filter_policies: ['exclude_test_orders'],
+          caveats: [], compiled_sql: 'SELECT region, SUM(net_amount) AS total FROM public.fact_orders GROUP BY 1',
+        },
       });
     }
 
@@ -448,7 +491,24 @@ test('full console smoke flow: Login -> Overview -> DataSources -> Models -> Pla
   await expect(page.getByTestId('query-result-panel')).toContainText('128500.5');
   await expect(page.getByTestId('compiled-sql-viewer')).toContainText('SELECT region');
 
-  // 6. Audit Logs Page: row + detail drawer
+  // 6. Exploratory flow: authorized discovery -> dry run -> unverified execution.
+  await page.getByTestId('playground-mode-exploratory').click();
+  await page.getByTestId('exploratory-mode-json').click();
+  await page.getByTestId('exploratory-json-input').fill(JSON.stringify({
+    domain: 'commerce',
+    root_entity: 'orders',
+    purpose: { user_question: 'Revenue by region?', reason: 'No governed metric fits', considered_metrics: ['net_revenue'] },
+    aggregations: [{ function: 'sum', field: 'orders.net_amount', alias: 'total', filters: [] }],
+    dimensions: ['orders.region'], filters: [], having: [], join_hints: {}, order_by: [], limit: 10,
+  }));
+  await page.getByTestId('exploratory-dry-run-btn').click();
+  await expect(page.getByTestId('unverified-governance-banner')).toContainText('UNVERIFIED');
+  await expect(page.getByTestId('exploratory-result-panel')).toContainText('0 rows');
+  await page.getByTestId('exploratory-execute-btn').click();
+  await expect(page.getByTestId('exploratory-result-panel')).toContainText('128500.5');
+  await expect(page.getByTestId('exploratory-mandatory-policies')).toContainText('exclude_test_orders');
+
+  // 7. Audit Logs Page: row + detail drawer
   await page.locator('nav a[href="/audit"]').click();
   const auditRow = page.getByTestId('audit-row-q-e2e-001');
   await expect(auditRow).toBeVisible();

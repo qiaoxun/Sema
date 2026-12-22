@@ -97,6 +97,7 @@ class Settings(BaseSettings):
     hmac_timestamp_skew_sec: float = Field(default=60.0, gt=0)
     trusted_proxy_ips: Annotated[tuple[str, ...], NoDecode] = ()
     unbounded_scan_roles: Annotated[tuple[str, ...], NoDecode] = ()
+    exploratory_query_roles: Annotated[tuple[str, ...], NoDecode] = ()
     hide_sql_roles: Annotated[tuple[str, ...], NoDecode] = ()
     admin_roles: Annotated[tuple[str, ...], NoDecode] = ("admin", "semantic_admin")
     platform_admin_roles: Annotated[tuple[str, ...], NoDecode] = ("platform_admin",)
@@ -122,6 +123,7 @@ class Settings(BaseSettings):
     @field_validator(
         "trusted_proxy_ips",
         "unbounded_scan_roles",
+        "exploratory_query_roles",
         "hide_sql_roles",
         "admin_roles",
         "platform_admin_roles",

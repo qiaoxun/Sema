@@ -7,11 +7,13 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { DslBuilderPanel } from '../components/playground/DslBuilderPanel';
-import type { SemanticQueryDSL } from '../lib/agentApi';
+import { ExploratoryDslBuilderPanel } from '../components/playground/ExploratoryDslBuilderPanel';
+import type { ExploratoryQueryDSL, SemanticQueryDSL } from '../lib/agentApi';
 import type {
   AuditLogEntry,
   AuditQueryPage,
   CallerIdentity,
+  ExecuteExploratoryQueryResponse,
   ExecuteSemanticQueryResponse,
   GetModelDetailsResponse,
   LookupDimensionValuesResponse,
@@ -546,6 +548,74 @@ describe('Agent Playground & Query Audit Console', () => {
     );
   });
 
+  it('executes metadata-backed exploratory dry runs, preserves governed state, and protects returned SQL', async () => {
+    const user = userEvent.setup();
+    let exploratoryPayload: Record<string, unknown> | null = null;
+    const detailsPayload: GetModelDetailsResponse = {
+      domains: [], entities: [], metrics: [],
+      exploratory: {
+        domains: [{
+          domain: 'commerce', limits: {}, entities: [{
+            name: 'orders', available: true,
+            dimensions: [{ name: 'region', type: 'string', functions: ['count_distinct'] }],
+            measures: [{ name: 'amount', type: 'decimal', functions: ['sum'] }],
+          }],
+        }],
+      },
+    };
+    const exploratoryResponse: ExecuteExploratoryQueryResponse = {
+      query_id: 'explore-1', trace_id: 'trace-explore-1', query_type: 'exploratory',
+      governance_status: 'unverified', warning: 'This result is not a governed metric.', dry_run: true,
+      normalized_query: {
+        root_entity: 'orders', aggregations: [{ function: 'count_rows', alias: 'row_count' }],
+        dimensions: [], time_dimension: null, filters: [], having: [], order_by: [],
+      },
+      columns: [], rows: [], row_count: 0, is_truncated: false, truncation_reason: null,
+      execution_time_ms: 7,
+      lineage_summary: {
+        datasource: 'analytics', root_entity: 'orders', join_paths: ['orders -> customers'],
+        mandatory_filter_policies: ['tenant_id = caller.tenant_id'], applied_filters: ['tenant_id = acme'],
+        caveats: ['Exploratory query'], compiled_sql: 'SELECT COUNT(*) FROM orders',
+      },
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith('/api/v1/auth/me')) return jsonResponse(makeCaller({ can_view_compiled_sql: false }));
+      if (url.endsWith('/api/v1/agent/tools/get_model_details')) return jsonResponse(detailsPayload);
+      if (url.endsWith('/api/v1/agent/tools/execute_exploratory_query')) {
+        exploratoryPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse(exploratoryResponse);
+      }
+      return jsonResponse({ detail: 'not found' }, 404);
+    });
+
+    renderApp(['/playground']);
+    const governedMetricInput = await screen.findByLabelText(/Metrics \(metrics\[\]\)/i);
+    await user.type(governedMetricInput, 'net_revenue{enter}');
+    expect(screen.getByTestId('dsl-metric-chip-net_revenue')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('fetch-details-btn'));
+    await user.click(screen.getByTestId('playground-mode-exploratory'));
+    const rootEntity = await screen.findByTestId('exploratory-root-entity');
+    await user.selectOptions(screen.getByLabelText('Domain'), 'commerce');
+    await user.selectOptions(rootEntity, 'orders');
+    await user.click(screen.getByTestId('exploratory-dry-run-btn'));
+
+    await screen.findByTestId('exploratory-result-panel');
+    expect(exploratoryPayload).toMatchObject({ domain: 'commerce', root_entity: 'orders', dry_run: true });
+    expect(screen.getByTestId('unverified-governance-banner')).toHaveTextContent('UNVERIFIED');
+    expect(screen.getByTestId('exploratory-normalized-plan')).toHaveTextContent('orders');
+    expect(screen.getByTestId('exploratory-joins')).toHaveTextContent('orders -> customers');
+    expect(screen.getByTestId('exploratory-mandatory-policies')).toHaveTextContent('tenant_id = caller.tenant_id');
+    expect(screen.getByTestId('exploratory-caveats')).toHaveTextContent('Exploratory query');
+    expect(screen.getByTestId('exploratory-sql-not-returned')).toBeInTheDocument();
+    expect(screen.queryByTestId('exploratory-compiled-sql')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId('playground-mode-governed'));
+    expect(await screen.findByTestId('dsl-metric-chip-net_revenue')).toBeInTheDocument();
+  });
+
   it('renders AuditLogsPage with filters, pagination, detail drawer, SQL masking, and platform-admin tenant filter', async () => {
     const user = userEvent.setup();
     const requestedUrls: string[] = [];
@@ -683,5 +753,57 @@ describe('Agent Playground & Query Audit Console', () => {
     const maskedNotice = await screen.findByTestId('audit-sql-masked-notice');
     expect(maskedNotice).toHaveTextContent('Compiled SQL Masked by Caller Role');
     expect(screen.queryByTestId('audit-drawer-compiled-sql')).not.toBeInTheDocument();
+  });
+});
+
+describe('ExploratoryDslBuilderPanel', () => {
+  it('builds an unverified exploratory dry run from discovery metadata only', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const onExecute = vi.fn();
+    const dsl: ExploratoryQueryDSL = {
+      domain: 'commerce',
+      root_entity: 'orders',
+      purpose: { user_question: '', reason: '', considered_metrics: [] },
+      aggregations: [{ function: 'count_rows', field: null, alias: 'order_count', filters: [] }],
+      dimensions: [], filters: [], having: [], join_hints: {}, order_by: [], limit: 100, dry_run: false,
+    };
+    render(
+      <I18nProvider><ExploratoryDslBuilderPanel
+        dsl={dsl}
+        onChange={onChange}
+        onExecute={onExecute}
+        isExecuting={false}
+        metadata={{ domains: [{ domain: 'commerce', limits: {}, entities: [{ name: 'orders', available: true, dimensions: [{ name: 'region', type: 'string', functions: ['count_distinct'] }], measures: [{ name: 'amount', type: 'decimal', functions: ['sum', 'avg'] }] }] }] }}
+      /></I18nProvider>,
+    );
+
+    expect(screen.getByTestId('exploratory-root-entity')).toHaveValue('orders');
+    expect(screen.queryByRole('option', { name: /hidden/i })).not.toBeInTheDocument();
+    await user.click(screen.getByTestId('exploratory-dry-run-btn'));
+    expect(onExecute).toHaveBeenCalledWith(expect.objectContaining({
+      root_entity: 'orders', dry_run: true,
+    }), true);
+  });
+
+  it('disables and prevents visual and raw JSON execution when discovery metadata is absent', async () => {
+    const user = userEvent.setup();
+    const onExecute = vi.fn();
+    render(
+      <I18nProvider><ExploratoryDslBuilderPanel
+        dsl={{ domain: 'commerce', root_entity: 'orders', purpose: { user_question: 'x', reason: 'y', considered_metrics: [] }, aggregations: [{ function: 'count_rows', field: null, alias: 'orders', filters: [] }] }}
+        onChange={vi.fn()} onExecute={onExecute} isExecuting={false} metadata={null}
+      /></I18nProvider>,
+    );
+
+    expect(screen.getByTestId('exploratory-execute-btn')).toBeDisabled();
+    expect(screen.getByTestId('exploratory-dry-run-btn')).toBeDisabled();
+    await user.click(screen.getByTestId('exploratory-dry-run-btn'));
+    await user.click(screen.getByTestId('exploratory-mode-json'));
+    const editor = await screen.findByTestId('exploratory-json-input');
+    await user.clear(editor);
+    await user.paste('{"domain":"commerce","root_entity":"orders","purpose":{},"aggregations":[{}]}');
+    await user.click(screen.getByTestId('exploratory-execute-btn'));
+    expect(onExecute).not.toHaveBeenCalled();
   });
 });

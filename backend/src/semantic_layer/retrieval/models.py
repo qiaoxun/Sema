@@ -175,12 +175,52 @@ class DomainSummaryModel(BaseModel):
     metrics: list[str] = Field(default_factory=list)
 
 
+class ExploratoryDimensionCapabilityModel(BaseModel):
+    """A non-sensitive dimension and its server-derived exploratory operations."""
+
+    name: str
+    type: str
+    functions: list[str] = Field(default_factory=list)
+
+
+class ExploratoryMeasureCapabilityModel(BaseModel):
+    """An enabled measure and its server-derived exploratory aggregations."""
+
+    name: str
+    type: str
+    functions: list[str] = Field(default_factory=list)
+
+
+class ExploratoryEntityCapabilityModel(BaseModel):
+    """An entity effectively available to an authorized exploratory caller."""
+
+    name: str
+    available: Literal[True] = True
+    dimensions: list[ExploratoryDimensionCapabilityModel] = Field(default_factory=list)
+    measures: list[ExploratoryMeasureCapabilityModel] = Field(default_factory=list)
+
+
+class ExploratoryDomainCapabilityModel(BaseModel):
+    """Effective policy limits and entity capabilities for one visible domain."""
+
+    domain: str
+    entities: list[ExploratoryEntityCapabilityModel] = Field(default_factory=list)
+    limits: dict[str, int] = Field(default_factory=dict)
+
+
+class ExploratoryMetadataModel(BaseModel):
+    """Authorized, advisory exploratory-query metadata derived from published IR."""
+
+    domains: list[ExploratoryDomainCapabilityModel] = Field(default_factory=list)
+
+
 class GetModelDetailsResponse(BaseModel):
     """Output schema for get_model_details."""
 
     domains: list[DomainSummaryModel] = Field(default_factory=list)
     entities: list[EntityDetailModel] = Field(default_factory=list)
     metrics: list[MetricDetailModel] = Field(default_factory=list)
+    exploratory: ExploratoryMetadataModel | None = None
 
 
 class LookupDimensionValuesRequest(_StrictAgentRequest):
@@ -241,6 +281,54 @@ class ExecuteSemanticQueryResponse(BaseModel):
     truncation_reason: str | None = None
     execution_time_ms: int = 0
     lineage_summary: LineageSummaryModel
+
+
+class ExploratoryNormalizedQueryModel(BaseModel):
+    """Normalized exploratory plan returned with an unverified result."""
+
+    root_entity: str
+    aggregations: list[dict[str, Any]] = Field(default_factory=list)
+    dimensions: list[str] = Field(default_factory=list)
+    time_dimension: dict[str, Any] | None = None
+    filters: list[dict[str, Any]] = Field(default_factory=list)
+    having: list[dict[str, Any]] = Field(default_factory=list)
+    order_by: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExploratoryOutputColumnModel(BaseModel):
+    """Typed column descriptor in exploratory query responses."""
+
+    name: str
+    type: str
+    role: Literal["dimension", "time_dimension", "aggregation"]
+
+
+class ExploratoryLineageSummaryModel(LineageSummaryModel):
+    """Exploratory lineage, including its root and mandatory policy names."""
+
+    root_entity: str
+    join_paths: list[str] = Field(default_factory=list)
+    mandatory_filter_policies: list[str] = Field(default_factory=list)
+    caveats: list[str] = Field(default_factory=list)
+
+
+class ExecuteExploratoryQueryResponse(BaseModel):
+    """Output schema for execute_exploratory_query."""
+
+    query_id: str
+    trace_id: str
+    query_type: Literal["exploratory"] = "exploratory"
+    governance_status: Literal["unverified"] = "unverified"
+    warning: str = "This result uses ad hoc aggregations, not governed metrics."
+    dry_run: bool = False
+    normalized_query: ExploratoryNormalizedQueryModel
+    columns: list[ExploratoryOutputColumnModel] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+    is_truncated: bool = False
+    truncation_reason: str | None = None
+    execution_time_ms: int = 0
+    lineage_summary: ExploratoryLineageSummaryModel
 
 
 class ExplainQueryLineageRequest(_StrictAgentRequest):

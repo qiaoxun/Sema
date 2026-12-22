@@ -65,6 +65,17 @@ _SCALAR_WHITELIST_FUNCTIONS = frozenset(
 )
 _ALLOWED_METRIC_FUNCTIONS = _AGGREGATE_FUNC_NAMES | _SCALAR_WHITELIST_FUNCTIONS
 
+PLATFORM_EXPLORATORY_LIMITS: dict[str, int] = {
+    "max_range_days": 366,
+    "max_aggregations": 50,
+    "max_dimensions": 50,
+    "max_filters": 100,
+    "max_aggregation_filters": 50,
+    "max_having": 50,
+    "max_join_depth": 8,
+    "max_limit": 5_000,
+}
+
 _SUBQUERY_NODES = (exp.Select, exp.Subquery, exp.Union, exp.With, exp.Exists, exp.Intersect, exp.Except)
 _SAFE_CARDINALITIES = frozenset({"one_to_one", "many_to_one"})
 _COMPOSITE_ALLOWED_FUNC_TYPES = (exp.Case, exp.If, exp.Coalesce, exp.Nullif)
@@ -484,6 +495,123 @@ def _entity_ir_field_names(entity: EntityIR) -> set[str]:
     if entity.primary_key.strip():
         fields.add(entity.primary_key.strip())
     return fields
+
+
+def _validate_exploratory_policy(ctx: _ValidationContext) -> None:
+    policy = ctx.bundle.exploratory_queries
+    for limit_name, platform_cap in PLATFORM_EXPLORATORY_LIMITS.items():
+        configured = getattr(policy, limit_name)
+        if configured is not None and configured > platform_cap:
+            ctx.add_issue(
+                "VAL-013",
+                "ERROR",
+                (
+                    f"exploratory_queries.{limit_name} must not exceed platform cap "
+                    f"{platform_cap} (got {configured})."
+                ),
+                ("exploratory_queries", limit_name),
+                remediation="Use a value at or below the platform cap.",
+            )
+
+    for e_idx, entity in enumerate(ctx.bundle.entities):
+        field_types = {
+            dimension.name: dimension.type for dimension in entity.dimensions
+        }
+        for f_idx, mandatory_filter in enumerate(entity.exploratory.mandatory_filters):
+            path = ("entities", e_idx, "exploratory", "mandatory_filters", f_idx)
+            field_type = field_types.get(mandatory_filter.field)
+            if field_type is None:
+                ctx.add_issue(
+                    "VAL-013",
+                    "ERROR",
+                    (
+                        f"Entity '{entity.name}' mandatory filter '{mandatory_filter.name}' "
+                        f"references unknown semantic dimension '{mandatory_filter.field}'."
+                    ),
+                    (*path, "field"),
+                    asset_id=entity.name,
+                    remediation="Reference a modeled dimension on the entity.",
+                )
+                continue
+            if not _mandatory_filter_value_is_compatible(
+                mandatory_filter.operator, mandatory_filter.value, field_type
+            ):
+                ctx.add_issue(
+                    "VAL-013",
+                    "ERROR",
+                    (
+                        f"Entity '{entity.name}' mandatory filter '{mandatory_filter.name}' "
+                        f"has a value incompatible with field '{mandatory_filter.field}' "
+                        f"of type '{field_type}'."
+                    ),
+                    (*path, "value"),
+                    asset_id=entity.name,
+                    remediation="Use a value and operator compatible with the modeled field type.",
+                )
+
+
+def _mandatory_filter_value_is_compatible(
+    operator: str, value: Any, field_type: str
+) -> bool:
+    if operator in {"is_null", "is_not_null"}:
+        return value is None
+    if operator == "between":
+        return isinstance(value, list) and len(value) == 2 and all(
+            _value_matches_field_type(item, field_type) for item in value
+        )
+    if operator in {"in", "not_in"}:
+        return isinstance(value, list) and bool(value) and all(
+            _value_matches_field_type(item, field_type) for item in value
+        )
+    if operator == "like":
+        return field_type == "string" and isinstance(value, str)
+    return _value_matches_field_type(value, field_type)
+
+
+def _value_matches_field_type(value: Any, field_type: str) -> bool:
+    if field_type == "boolean":
+        return isinstance(value, bool)
+    if field_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if field_type == "decimal":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if field_type == "string":
+        return isinstance(value, str)
+    if field_type == "date":
+        return _is_valid_iso_date(value)
+    if field_type == "datetime":
+        return _is_valid_iso_datetime(value)
+    if field_type == "timestamptz":
+        return _is_valid_iso_timestamptz(value)
+    return False
+
+
+def _is_valid_iso_date(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_valid_iso_datetime(value: Any) -> bool:
+    return _parse_iso_datetime(value) is not None
+
+
+def _is_valid_iso_timestamptz(value: Any) -> bool:
+    parsed = _parse_iso_datetime(value)
+    return parsed is not None and parsed.tzinfo is not None and parsed.utcoffset() is not None
+
+
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str) or ("T" not in value and " " not in value):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 def _validate_entities(ctx: _ValidationContext) -> None:
@@ -1821,6 +1949,7 @@ class StaticModelValidator:
         )
 
         _validate_entities(ctx)
+        _validate_exploratory_policy(ctx)
         _validate_relationships(ctx)
         _validate_metrics(ctx)
         _validate_verified_queries(ctx)

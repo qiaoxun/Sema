@@ -112,6 +112,31 @@ class JoinPlan:
 class JoinPathPlanner:
     """Directed multigraph join path planner using prefix trees and Yen's k=2."""
 
+    @classmethod
+    def validate_join_hints(
+        cls,
+        root_entity: str,
+        join_hints: Mapping[str, str],
+        domain_ir: DomainIR,
+    ) -> dict[str, str]:
+        """Validate and canonicalize explicit paths from one grain root."""
+        root_key = domain_ir.resolve_entity_key(root_entity)
+        if root_key is None or domain_ir.resolve_entity(root_key) is None:
+            _raise_error(
+                "UNKNOWN_ENTITY",
+                f"Unknown grain root entity '{root_entity}' in domain '{domain_ir.domain}'.",
+                details={"entity": root_entity},
+            )
+        normalized_hints = cls._normalize_join_hints(join_hints, domain_ir)
+        for target_key, hint_str in normalized_hints.items():
+            cls._resolve_hint_path(
+                root_key=root_key,
+                target_key=target_key,
+                hint_str=hint_str,
+                domain_ir=domain_ir,
+            )
+        return normalized_hints
+
     @staticmethod
     def _make_alias(
         role_chain: Sequence[str],

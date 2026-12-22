@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import time
@@ -14,6 +16,8 @@ from sqlglot import exp
 from semantic_layer.auth.context import CallerContext
 from semantic_layer.compiler.cte_builder import _virtual_view_cte_name
 from semantic_layer.compiler.dialect import DialectName
+from semantic_layer.compiler.exploratory_pipeline import ExploratoryCompilerPipeline
+from semantic_layer.compiler.exploratory_validator import ExploratoryQueryValidator
 from semantic_layer.compiler.pipeline import CompiledQuery, CompilerPipeline
 from semantic_layer.compute import ComputeExecutor
 from semantic_layer.domain.dsl_schema import (
@@ -22,6 +26,7 @@ from semantic_layer.domain.dsl_schema import (
     SemanticQueryDSL,
 )
 from semantic_layer.domain.dsl_validator import DSLValidator
+from semantic_layer.domain.exploratory_dsl import ExploratoryQueryDSL
 from semantic_layer.domain.ir import DomainIR, EntityIR
 from semantic_layer.execution.executor import (
     AsyncSQLAdapter,
@@ -31,6 +36,7 @@ from semantic_layer.execution.executor import (
 )
 from semantic_layer.observability import (
     COMPILE_DURATION_SECONDS,
+    EXPLORATORY_QUERY_ATTEMPTS_TOTAL,
     GUARDRAIL_BLOCKS_TOTAL,
     RETRIEVAL_DURATION_SECONDS,
     guardrail_rule_for_error_code,
@@ -47,9 +53,13 @@ from semantic_layer.retrieval.model_details import (
 )
 from semantic_layer.retrieval.models import (
     AgentToolErrorPayload,
+    ExecuteExploratoryQueryResponse,
     ExecuteSemanticQueryResponse,
     ExplainQueryLineageRequest,
     ExplainQueryLineageResponse,
+    ExploratoryLineageSummaryModel,
+    ExploratoryNormalizedQueryModel,
+    ExploratoryOutputColumnModel,
     GetModelDetailsRequest,
     GetModelDetailsResponse,
     LineageSummaryModel,
@@ -149,6 +159,25 @@ def _sanitize_value(value: Any) -> Any:
     return value
 
 
+def _fingerprint_shape(value: Any) -> Any:
+    """Normalize a payload to a stable structure without retaining input values."""
+    if isinstance(value, Mapping):
+        return {str(key): _fingerprint_shape(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_fingerprint_shape(item) for item in value]
+    if value is None:
+        return "null"
+    return type(value).__name__
+
+
+def _request_fingerprint(payload: Mapping[str, Any]) -> str:
+    """Return a stable fingerprint of request structure, never request values."""
+    canonical = json.dumps(
+        _fingerprint_shape(payload), sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class AgentServiceError(Exception):
     """Unified service error carrying a SelfHealingError payload + trace_id."""
 
@@ -233,6 +262,7 @@ class AuditEvent(BaseModel):
     domain_name: str | None = None
     datasource: str | None = None
     request_payload: dict[str, Any] = Field(default_factory=dict)
+    request_fingerprint: str | None = None
     compiled_sql: str | None = None
     status: AuditStatus
     error_code: str | None = None
@@ -377,6 +407,7 @@ class AgentToolService:
         model_details_service: ModelDetailsService | None = None,
         enum_lookup_service: EnumLookupService | None = None,
         compiler_pipeline: CompilerPipeline | None = None,
+        exploratory_compiler_pipeline: ExploratoryCompilerPipeline | None = None,
         compute_executor: ComputeExecutor | None = None,
         query_executor: QueryExecutor | None = None,
         adapter_resolver: WarehouseAdapterResolver | None = None,
@@ -399,6 +430,9 @@ class AgentToolService:
             else None
         )
         self._compiler_pipeline = compiler_pipeline or CompilerPipeline()
+        self._exploratory_compiler_pipeline = (
+            exploratory_compiler_pipeline or ExploratoryCompilerPipeline()
+        )
         self._compute_executor = compute_executor or ComputeExecutor()
         self._query_executor = query_executor or QueryExecutor()
         self._adapter_resolver = adapter_resolver
@@ -510,7 +544,10 @@ class AgentToolService:
         matching = [
             ir
             for ir in visible_irs
-            if all(ir.resolve_metric(metric_name) is not None for metric_name in dsl.metrics)
+            if all(
+                ir.resolve_metric(metric_name) is not None
+                for metric_name in dsl.metrics
+            )
         ]
         if len(matching) == 1:
             return matching[0]
@@ -726,6 +763,231 @@ class AgentToolService:
             row_count_fn=lambda resp: len(resp.matches),
         )
 
+    async def execute_exploratory_query(
+        self,
+        raw_payload: Mapping[str, Any],
+        caller: CallerContext,
+    ) -> ExecuteExploratoryQueryResponse:
+        """Validate, compile, execute, and audit one explicitly unverified aggregate query."""
+        query_id = f"qry_{uuid.uuid4().hex}"
+        trace_id = caller.trace_id
+        payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+        sanitized_payload = _sanitize_mapping(payload)
+        fingerprint = _request_fingerprint(sanitized_payload)
+        domain_name = (
+            str(payload["domain"]) if payload.get("domain") is not None else None
+        )
+        datasource: str | None = None
+        dialect: DialectName = "postgresql"
+        compile_ms: int | None = None
+        exec_ms: int | None = None
+
+        try:
+            try:
+                dsl = ExploratoryQueryDSL.model_validate(raw_payload)
+            except ValidationError as exc:
+                safe_errors = [
+                    {
+                        "loc": [str(part) for part in err.get("loc", ())],
+                        "msg": _sanitize_text(str(err.get("msg", ""))),
+                        "type": str(err.get("type", "")),
+                    }
+                    for err in exc.errors(include_url=False, include_input=False)
+                ]
+                raise AgentServiceError.sanitized(
+                    error_code="INVALID_EXPLORATORY_DSL",
+                    http_status=422,
+                    retryable_by_agent=True,
+                    message="Exploratory query DSL validation failed.",
+                    details={"validation_errors": safe_errors},
+                    suggested_fix="Fix the exploratory query fields and retry.",
+                    trace_id=trace_id,
+                ) from exc
+
+            domain_ir = self._ir_resolver.resolve_visible_domains(dsl.domain, caller)[0]
+            domain_name = domain_ir.domain
+            datasource = domain_ir.datasource
+            adapter: AsyncSQLAdapter | None = None
+            grants: Iterable[str] | None = None
+            if self._adapter_resolver is not None:
+                adapter, dialect, grants = await self._adapter_resolver.resolve_adapter(
+                    datasource
+                )
+            elif not dsl.dry_run:
+                raise AgentServiceError.sanitized(
+                    error_code="WAREHOUSE_EXECUTION_ERROR",
+                    http_status=502,
+                    retryable_by_agent=False,
+                    message="Warehouse adapter resolver is not configured.",
+                    details={"datasource": datasource},
+                    suggested_fix="Contact an administrator to configure datasource connections.",
+                    trace_id=trace_id,
+                )
+
+            compile_start = time.perf_counter()
+            try:
+                with trace_span(
+                    "compile",
+                    trace_id=trace_id,
+                    attributes={"query_type": "exploratory", "dialect": dialect},
+                ):
+                    validated = ExploratoryQueryValidator.validate(
+                        dsl, domain_ir, caller
+                    )
+                    compiled = await self._compute_executor.run(
+                        self._exploratory_compiler_pipeline.compile,
+                        validated,
+                        domain_ir,
+                        dialect,
+                        caller,
+                    )
+            finally:
+                compile_elapsed = time.perf_counter() - compile_start
+                COMPILE_DURATION_SECONDS.labels(
+                    domain=domain_name or "unknown",
+                    dialect=dialect,
+                ).observe(compile_elapsed)
+                compile_ms = int(compile_elapsed * 1000)
+            if dsl.dry_run:
+                rows: list[dict[str, Any]] = []
+                is_truncated = False
+                truncation_reason: str | None = None
+                exec_ms = 0
+            else:
+                assert adapter is not None
+                exec_start = time.perf_counter()
+                with trace_span(
+                    "warehouse_exec",
+                    trace_id=trace_id,
+                    attributes={"query_type": "exploratory", "dialect": dialect},
+                ):
+                    result = await self._query_executor.execute(
+                        compiled, adapter, grants=grants, datasource_name=datasource
+                    )
+                exec_ms = int((time.perf_counter() - exec_start) * 1000)
+                rows = list(result.get("rows", ()))
+                is_truncated = bool(result.get("is_truncated", False))
+                truncation_reason = result.get("truncation_reason")
+
+            refs = [*validated.dimensions]
+            if validated.time_spec is not None:
+                refs.append(validated.time_spec)
+            refs.extend(
+                item.dimension_ref
+                for item in validated.where_filters
+                if item.dimension_ref is not None
+            )
+            join_paths = sorted(
+                {
+                    ".".join((validated.root_entity_key, *ref.role_path))
+                    for ref in refs
+                    if ref.role_path
+                }
+            )
+            normalized = ExploratoryNormalizedQueryModel(
+                root_entity=validated.root_entity_key,
+                aggregations=[
+                    item.raw.model_dump(mode="json") for item in validated.aggregations
+                ],
+                dimensions=[item.raw for item in validated.dimensions],
+                time_dimension=(
+                    dsl.time_dimension.model_dump(mode="json")
+                    if dsl.time_dimension
+                    else None
+                ),
+                filters=validated.normalized_filters(),
+                having=[
+                    item.raw.model_dump(mode="json", exclude={"value"})
+                    for item in validated.having
+                ],
+                order_by=[item.model_dump(mode="json") for item in validated.order_by],
+            )
+            response = ExecuteExploratoryQueryResponse(
+                query_id=query_id,
+                trace_id=trace_id,
+                dry_run=dsl.dry_run,
+                normalized_query=normalized,
+                columns=[
+                    ExploratoryOutputColumnModel(
+                        name=column.name,
+                        type=column.type,
+                        role=(
+                            "aggregation" if column.role == "metric" else column.role
+                        ),
+                    )
+                    for column in compiled.columns
+                ],
+                rows=rows,
+                row_count=len(rows),
+                is_truncated=is_truncated,
+                truncation_reason=truncation_reason,
+                execution_time_ms=exec_ms,
+                lineage_summary=ExploratoryLineageSummaryModel(
+                    datasource=datasource,
+                    root_entity=validated.root_entity_key,
+                    join_paths=join_paths,
+                    mandatory_filter_policies=list(validated.mandatory_filter_names),
+                    caveats=[
+                        "This result uses ad hoc aggregations, not governed metrics."
+                    ],
+                    applied_filters=[
+                        item["field"] for item in validated.normalized_filters()
+                    ],
+                    compiled_sql=compiled.lineage_sql
+                    if caller.can_view_compiled_sql
+                    else None,
+                ),
+            )
+        except Exception as exc:
+            err = self._normalize_error(exc, trace_id=trace_id, datasource=datasource)
+            _record_guardrail_block(err.error_code)
+            EXPLORATORY_QUERY_ATTEMPTS_TOTAL.labels(
+                query_type="exploratory",
+                dialect=dialect,
+                outcome=_audit_status_for_error(err.error),
+            ).inc()
+            await self._emit_audit(
+                AuditEvent(
+                    query_id=query_id,
+                    trace_id=trace_id,
+                    tenant_id=caller.tenant_id,
+                    user_id=caller.user_id,
+                    tool_name="execute_exploratory_query",
+                    domain_name=domain_name,
+                    datasource=datasource,
+                    request_payload=sanitized_payload,
+                    request_fingerprint=fingerprint,
+                    status=_audit_status_for_error(err.error),
+                    error_code=err.error_code,
+                    compile_ms=compile_ms,
+                    exec_ms=exec_ms,
+                )
+            )
+            raise err from exc
+
+        EXPLORATORY_QUERY_ATTEMPTS_TOTAL.labels(
+            query_type="exploratory", dialect=dialect, outcome="success"
+        ).inc()
+        await self._emit_audit(
+            AuditEvent(
+                query_id=query_id,
+                trace_id=trace_id,
+                tenant_id=caller.tenant_id,
+                user_id=caller.user_id,
+                tool_name="execute_exploratory_query",
+                domain_name=domain_name,
+                datasource=datasource,
+                request_payload=sanitized_payload,
+                request_fingerprint=fingerprint,
+                status="success",
+                compile_ms=compile_ms,
+                exec_ms=exec_ms,
+                row_count=response.row_count,
+                is_truncated=response.is_truncated,
+            )
+        )
+        return response
+
     async def execute_semantic_query(
         self,
         dsl: SemanticQueryDSL | dict[str, Any],
@@ -744,10 +1006,13 @@ class AgentToolService:
         domain_name: str | None = (
             dsl.domain
             if isinstance(dsl, SemanticQueryDSL)
-            else (str(raw_payload["domain"]) if raw_payload.get("domain") is not None else None)
+            else (
+                str(raw_payload["domain"])
+                if raw_payload.get("domain") is not None
+                else None
+            )
         )
         datasource: str | None = None
-        compiled_sql: str | None = None
         compile_ms: int | None = None
         exec_ms: int | None = None
 
@@ -831,8 +1096,6 @@ class AgentToolService:
                     dialect=dialect,
                 ).observe(compile_elapsed)
                 compile_ms = int(compile_elapsed * 1000)
-            compiled_sql = compiled.sql
-
             if dsl_model.dry_run:
                 rows: list[dict[str, Any]] = []
                 row_count = 0
@@ -863,7 +1126,9 @@ class AgentToolService:
                 is_truncated = bool(result.get("is_truncated", False))
                 truncation_reason = result.get("truncation_reason")
 
-            applied_filters = _build_applied_filters(compiled, dsl_model, domain_ir, caller)
+            applied_filters = _build_applied_filters(
+                compiled, dsl_model, domain_ir, caller
+            )
             columns = [
                 OutputColumnModel(
                     name=col.name,
@@ -877,7 +1142,9 @@ class AgentToolService:
                 datasource=domain_ir.datasource,
                 applied_filters=applied_filters,
                 metric_definitions=dict(compiled.metric_definitions),
-                compiled_sql=compiled.lineage_sql if caller.can_view_compiled_sql else None,
+                compiled_sql=compiled.lineage_sql
+                if caller.can_view_compiled_sql
+                else None,
             )
             response = ExecuteSemanticQueryResponse(
                 query_id=query_id,
@@ -904,7 +1171,6 @@ class AgentToolService:
                     domain_name=domain_name,
                     datasource=datasource,
                     request_payload=sanitized_payload,
-                    compiled_sql=compiled_sql,
                     status=_audit_status_for_error(err.error),
                     error_code=err.error_code,
                     compile_ms=compile_ms,
@@ -923,7 +1189,6 @@ class AgentToolService:
                 domain_name=domain_name,
                 datasource=datasource,
                 request_payload=sanitized_payload,
-                compiled_sql=compiled_sql,
                 status="success",
                 compile_ms=compile_ms,
                 exec_ms=exec_ms,

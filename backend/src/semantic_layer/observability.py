@@ -49,6 +49,11 @@ WAREHOUSE_EXEC_DURATION_SECONDS = Histogram(
     "Warehouse query execution duration",
     ["datasource", "dialect"],
 )
+EXPLORATORY_QUERY_ATTEMPTS_TOTAL = Counter(
+    "sl_exploratory_query_attempts_total",
+    "Exploratory query attempts by stable execution outcome",
+    ["query_type", "dialect", "outcome"],
+)
 GUARDRAIL_BLOCKS_TOTAL = Counter(
     "sl_guardrail_blocks_total",
     "Security and resource guardrail blocks",
@@ -110,7 +115,9 @@ def _otlp_attributes(attrs: Mapping[str, Any] | None) -> list[dict[str, Any]]:
 
 
 def _serialize_otlp_spans(spans: Sequence[ReadableSpan]) -> dict[str, Any]:
-    grouped: dict[tuple[tuple[str, str], ...], tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    grouped: dict[
+        tuple[tuple[str, str], ...], tuple[dict[str, Any], list[dict[str, Any]]]
+    ] = {}
     for span in spans:
         res_attrs = dict(span.resource.attributes) if span.resource is not None else {}
         res_key = tuple(sorted((str(k), str(v)) for k, v in res_attrs.items()))
@@ -129,7 +136,11 @@ def _serialize_otlp_spans(spans: Sequence[ReadableSpan]) -> dict[str, Any]:
             "attributes": _otlp_attributes(span.attributes),
             "status": {
                 "code": span.status.status_code.value,
-                **({"message": span.status.description} if span.status.description else {}),
+                **(
+                    {"message": span.status.description}
+                    if span.status.description
+                    else {}
+                ),
             },
         }
         if parent_hex:
@@ -176,10 +187,14 @@ class OtlpHttpSpanExporter(SpanExporter):
             )
             if response.is_success:
                 return SpanExportResult.SUCCESS
-            _logger.warning("otlp_export_http_error", extra={"status": response.status_code})
+            _logger.warning(
+                "otlp_export_http_error", extra={"status": response.status_code}
+            )
             return SpanExportResult.FAILURE
         except Exception as exc:  # noqa: BLE001 — telemetry must never break requests
-            _logger.warning("otlp_export_failed", extra={"error_type": type(exc).__name__})
+            _logger.warning(
+                "otlp_export_failed", extra={"error_type": type(exc).__name__}
+            )
             return SpanExportResult.FAILURE
 
     def shutdown(self) -> None:
@@ -242,7 +257,10 @@ def trace_span(
         except BaseException as exc:
             span.record_exception(exc)
             span.set_status(
-                Status(StatusCode.ERROR, str(getattr(exc, "error_code", type(exc).__name__)))
+                Status(
+                    StatusCode.ERROR,
+                    str(getattr(exc, "error_code", type(exc).__name__)),
+                )
             )
             raise
 
@@ -256,8 +274,7 @@ class TraceIdMiddleware:
     @staticmethod
     def _fallback_trace_id(scope: Scope) -> str:
         raw_headers = {
-            k.lower(): v.decode("latin-1")
-            for k, v in scope.get("headers", [])
+            k.lower(): v.decode("latin-1") for k, v in scope.get("headers", [])
         }
         candidate = raw_headers.get(b"x-trace-id") or raw_headers.get(b"traceparent")
         if candidate is not None and _SAFE_TRACE_ID_RE.fullmatch(candidate):
@@ -314,6 +331,7 @@ def metrics_response() -> Response:
 __all__ = [
     "AUDIT_DROPPED_TOTAL",
     "COMPILE_DURATION_SECONDS",
+    "EXPLORATORY_QUERY_ATTEMPTS_TOTAL",
     "GUARDRAIL_BLOCKS_TOTAL",
     "POOL_IN_USE_CONNECTIONS",
     "RETRIEVAL_DURATION_SECONDS",

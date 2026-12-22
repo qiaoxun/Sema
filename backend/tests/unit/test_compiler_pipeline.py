@@ -9,6 +9,7 @@ import sqlglot
 from sqlglot import exp
 
 from semantic_layer.compiler.dialect import BindContext, DialectName, sqlglot_dialect
+from semantic_layer.compiler.partition_context import PartitionConstraintContext
 from semantic_layer.compiler.pipeline import (
     ASTGuardProtocol,
     CompiledQuery,
@@ -25,7 +26,6 @@ from semantic_layer.domain.dsl_schema import (
     SemanticQueryDSL,
     TimeDimensionDSL,
 )
-from semantic_layer.domain.dsl_validator import ValidatedDSL
 from semantic_layer.domain.ir import DomainIR, build_domain_ir
 from semantic_layer.domain.yaml_schema import DomainBundle
 
@@ -594,14 +594,13 @@ async def test_hooks_invoked_in_stage_order_and_compute_executor_runs_off_thread
             self,
             *,
             grain_plans: Sequence[Any],
-            validated_dsl: ValidatedDSL,
+            partition_context: PartitionConstraintContext,
             domain_ir: DomainIR,
             dialect: DialectName,
-            caller_context: Any | None = None,
         ) -> None:
             call_order.append("partition_guard")
-            assert caller_context == {"tenant_id": "t_1"}
-            assert isinstance(validated_dsl, ValidatedDSL)
+            assert isinstance(partition_context, PartitionConstraintContext)
+            assert partition_context.allow_unbounded_partition_scan is False
             assert dialect == "postgresql"
             for grain in grain_plans:
                 grain.where_predicates.append(
