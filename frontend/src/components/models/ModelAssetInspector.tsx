@@ -17,6 +17,7 @@ import type { DatasourcePublic } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import type {
   DomainMetadataPatch,
+  DomainExploratoryPolicyInput,
   EntityPatchInput,
   GlossaryInput,
   MetricInput,
@@ -87,12 +88,21 @@ export function ModelAssetInspector({
   const [domainDisplayName, setDomainDisplayName] = useState(preview.displayName ?? '');
   const [domainDatasource, setDomainDatasource] = useState(preview.datasource);
   const [domainTimezone, setDomainTimezone] = useState(preview.timezone || 'UTC');
+  const [exploratoryEnabled, setExploratoryEnabled] = useState(preview.exploratory.enabled);
+  const [allowedRoles, setAllowedRoles] = useState(preview.exploratory.allowedRoles.join(', '));
+  const [exploratoryPolicyError, setExploratoryPolicyError] = useState<string | null>(null);
+  const [exploratoryLimits, setExploratoryLimits] = useState<Record<string, string>>({
+    maxRangeDays: preview.exploratory.maxRangeDays?.toString() ?? '', maxAggregations: preview.exploratory.maxAggregations?.toString() ?? '', maxDimensions: preview.exploratory.maxDimensions?.toString() ?? '', maxFilters: preview.exploratory.maxFilters?.toString() ?? '', maxAggregationFilters: preview.exploratory.maxAggregationFilters?.toString() ?? '', maxHaving: preview.exploratory.maxHaving?.toString() ?? '', maxJoinDepth: preview.exploratory.maxJoinDepth?.toString() ?? '', maxLimit: preview.exploratory.maxLimit?.toString() ?? '',
+  });
 
   useEffect(() => {
     setDomainDisplayName(preview.displayName ?? '');
     setDomainDatasource(preview.datasource);
     setDomainTimezone(preview.timezone || 'UTC');
-  }, [preview.displayName, preview.datasource, preview.timezone]);
+    setExploratoryEnabled(preview.exploratory.enabled);
+    setAllowedRoles(preview.exploratory.allowedRoles.join(', '));
+    setExploratoryLimits({ maxRangeDays: preview.exploratory.maxRangeDays?.toString() ?? '', maxAggregations: preview.exploratory.maxAggregations?.toString() ?? '', maxDimensions: preview.exploratory.maxDimensions?.toString() ?? '', maxFilters: preview.exploratory.maxFilters?.toString() ?? '', maxAggregationFilters: preview.exploratory.maxAggregationFilters?.toString() ?? '', maxHaving: preview.exploratory.maxHaving?.toString() ?? '', maxJoinDepth: preview.exploratory.maxJoinDepth?.toString() ?? '', maxLimit: preview.exploratory.maxLimit?.toString() ?? '' });
+  }, [preview.displayName, preview.datasource, preview.timezone, preview.exploratory]);
 
   if (preview.parseError) {
     return (
@@ -130,11 +140,19 @@ export function ModelAssetInspector({
 
   function handleSaveDomainMeta(e: FormEvent) {
     e.preventDefault();
-    onUpdateDomainMeta({
-      displayName: domainDisplayName.trim() || null,
-      datasource: domainDatasource.trim(),
-      timezone: domainTimezone.trim() || 'UTC',
-    });
+    const entries = Object.entries(exploratoryLimits).filter(([, raw]) => raw.trim());
+    const invalid = entries.find(([, raw]) => !Number.isInteger(Number(raw)) || Number(raw) < 1);
+    if (invalid) {
+      setExploratoryPolicyError(`${t('models.invalidPositiveLimit')}: ${invalid[0]}`);
+      return;
+    }
+    setExploratoryPolicyError(null);
+    const exploratory: DomainExploratoryPolicyInput = {
+      enabled: exploratoryEnabled,
+      allowedRoles: allowedRoles.split(',').map((role) => role.trim()).filter(Boolean),
+      ...Object.fromEntries(entries.map(([key, raw]) => [key, Number(raw)])),
+    };
+    onUpdateDomainMeta({ displayName: domainDisplayName.trim() || null, datasource: domainDatasource.trim(), timezone: domainTimezone.trim() || 'UTC', exploratory });
   }
 
   return (
@@ -423,6 +441,18 @@ export function ModelAssetInspector({
                   className="w-full px-2.5 py-1.5 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-xs font-mono"
                 />
               </div>
+
+              <section className="space-y-2 pt-2 border-t border-[var(--sl-border)]" data-testid="domain-exploratory-policy">
+                <label className="flex items-center justify-between gap-2 text-xs font-semibold text-[var(--sl-ink)]">
+                  {t('models.exploratoryDomainEnabled')}
+                  <input aria-label={t('models.exploratoryDomainEnabled')} type="checkbox" checked={exploratoryEnabled} onChange={(e) => setExploratoryEnabled(e.target.checked)} />
+                </label>
+                <div><label htmlFor="domain-exploratory-roles" className="block text-[10px] font-semibold uppercase text-[var(--sl-ink-muted)] mb-1">{t('models.allowedRolesLabel')}</label><input id="domain-exploratory-roles" value={allowedRoles} onChange={(e) => setAllowedRoles(e.target.value)} placeholder="analyst, data_engineer" className="w-full px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-xs font-mono" /></div>
+                {exploratoryPolicyError && <div role="alert" className="text-xs text-[var(--sl-crimson)]">{exploratoryPolicyError}</div>}
+                <div className="grid grid-cols-2 gap-2">
+                  {([['maxRangeDays', 'models.maxRangeDaysLabel'], ['maxAggregations', 'models.maxAggregationsLabel'], ['maxDimensions', 'models.maxDimensionsLabel'], ['maxFilters', 'models.maxFiltersLabel'], ['maxAggregationFilters', 'models.maxAggregationFiltersLabel'], ['maxHaving', 'models.maxHavingLabel'], ['maxJoinDepth', 'models.maxJoinDepthLabel'], ['maxLimit', 'models.maxLimitLabel']] as const).map(([key, label]) => <div key={key}><label htmlFor={`domain-${key}`} className="block text-[10px] text-[var(--sl-ink-muted)] mb-0.5">{t(label)}</label><input id={`domain-${key}`} type="number" min="1" value={exploratoryLimits[key] ?? ''} onChange={(e) => setExploratoryLimits((prev) => ({ ...prev, [key]: e.target.value }))} className="w-full px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-xs font-mono" /></div>)}
+                </div>
+              </section>
             </form>
 
             {/* Verified Queries Summary */}

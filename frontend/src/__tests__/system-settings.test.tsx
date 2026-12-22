@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -89,6 +89,23 @@ const SAMPLE_SNAPSHOT = {
       editable: true,
       value: null,
       env_default: null,
+      configured: true,
+      modified: false,
+      restart_pending: false,
+      options: [],
+      min_value: null,
+      max_value: null,
+    },
+    {
+      key: 'exploratory_query_roles',
+      category: 'auth',
+      value_type: 'string_list',
+      apply_mode: 'hot',
+      description: 'Roles permitted to execute unverified exploratory aggregation queries.',
+      secret: false,
+      editable: true,
+      value: [],
+      env_default: [],
       configured: true,
       modified: false,
       restart_pending: false,
@@ -303,6 +320,35 @@ describe('SystemSettingsPage & PlatformAdminRouteGuard', () => {
       reason: 'Raise vector weight for semantic search',
     });
     expect(await screen.findByText(/System settings saved/)).toBeInTheDocument();
+
+    // Integer fields retain invalid decimal/exponent text rather than truncating it.
+    const searchInputAfterSave = screen.getByLabelText('Filter setting keys or descriptions…');
+    await user.type(searchInputAfterSave, 'login_token_ttl_sec');
+    const ttlInput = screen.getByLabelText('login_token_ttl_sec');
+    fireEvent.change(ttlInput, { target: { value: '1e3' } });
+    expect(ttlInput).toHaveDisplayValue('1e3');
+    await user.type(screen.getByLabelText(/Change Reason/i), 'Reject fractional token lifetime');
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(await screen.findByText('login_token_ttl_sec: must be a valid number.')).toBeInTheDocument();
+    fireEvent.change(ttlInput, { target: { value: '12.5' } });
+    expect(ttlInput).toHaveDisplayValue('12.5');
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(await screen.findByText('login_token_ttl_sec: must be a valid number.')).toBeInTheDocument();
+    expect(capturedPutPayload).toMatchObject({ updates: { search_w_vec: 0.75 } });
+    await user.click(screen.getByRole('button', { name: 'Discard Draft' }));
+    await user.click(screen.getByRole('button', { name: 'Clear search' }));
+
+    // The global exploratory capability uses the backend string-list setting exactly.
+    await user.click(screen.getByRole('button', { name: 'Auth & RBAC' }));
+    const rolesInput = screen.getByLabelText('exploratory_query_roles');
+    await user.type(rolesInput, 'analyst{enter}');
+    expect(screen.getByText('analyst')).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/Change Reason/i), 'Enable analyst exploratory queries');
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+    await waitFor(() => expect(capturedPutPayload).toMatchObject({
+      updates: { exploratory_query_roles: ['analyst'] },
+      reason: 'Enable analyst exploratory queries',
+    }));
 
     // Switch to Change History tab
     await user.click(screen.getByRole('button', { name: 'Change History' }));

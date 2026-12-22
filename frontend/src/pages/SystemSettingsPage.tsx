@@ -188,6 +188,7 @@ function StringListEditor({
       {!disabled && (
         <input
           id={id}
+          aria-label={id.replace('setting-', '')}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={handleKeyDown}
@@ -371,20 +372,29 @@ export function SystemSettingsPage() {
       return;
     }
 
-    for (const [key, value] of Object.entries(dirtyPayload.updates)) {
-      if (typeof value === 'string') {
-        const item = snapshot.items.find((entry) => entry.key === key);
-        if (item && (item.value_type === 'int' || item.value_type === 'float')) {
-          setSaveError(`${key}: ${t('settings.invalidNumber')}`);
-          return;
-        }
+    const updates = { ...dirtyPayload.updates };
+    for (const [key, value] of Object.entries(updates)) {
+      const item = snapshot.items.find((entry) => entry.key === key);
+      if (!item || (item.value_type !== 'int' && item.value_type !== 'float')) continue;
+
+      const raw = typeof value === 'string' ? value.trim() : String(value);
+      const isValidInteger = /^[+-]?\d+$/.test(raw);
+      const parsed = Number(raw);
+      if (
+        !raw ||
+        !Number.isFinite(parsed) ||
+        (item.value_type === 'int' && !isValidInteger)
+      ) {
+        setSaveError(`${key}: ${t('settings.invalidNumber')}`);
+        return;
       }
+      updates[key] = parsed;
     }
 
     updateMutation.mutate(
       {
         version: snapshot.version,
-        updates: dirtyPayload.updates,
+        updates,
         reset_keys: dirtyPayload.resetKeys,
         secret_updates: dirtyPayload.secretUpdates,
         reason: cleanedReason,
@@ -824,18 +834,7 @@ export function SystemSettingsPage() {
                               ? ''
                               : String(currentValue)
                           }
-                          onChange={(e) => {
-                            const raw = e.target.value;
-                            if (raw.trim() === '') {
-                              setFieldValue(item, '');
-                              return;
-                            }
-                            const num =
-                              item.value_type === 'int'
-                                ? Number.parseInt(raw, 10)
-                                : Number.parseFloat(raw);
-                            setFieldValue(item, Number.isNaN(num) ? raw : num);
-                          }}
+                          onChange={(e) => setFieldValue(item, e.target.value)}
                           className="w-full px-3 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] text-xs font-mono outline-none focus:border-[var(--sl-accent)] disabled:opacity-60"
                         />
                       ) : (
