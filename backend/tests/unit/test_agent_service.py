@@ -385,6 +385,7 @@ async def test_execute_semantic_query_live_execution_and_audit() -> None:
     assert event.is_truncated is False
     assert event.compile_ms is not None and event.compile_ms >= 0
     assert event.exec_ms is not None and event.exec_ms >= 0
+    assert event.compiled_sql is None
 
 
 @pytest.mark.asyncio

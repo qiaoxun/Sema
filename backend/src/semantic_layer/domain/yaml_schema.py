@@ -181,6 +181,7 @@ class MeasureDef(_StrictYAMLModel):
     type: MeasureDataType
     description: str | None = None
     allow_exploratory: bool = False
+    non_additive: bool = False
 
 
 class DimensionDef(_StrictYAMLModel):

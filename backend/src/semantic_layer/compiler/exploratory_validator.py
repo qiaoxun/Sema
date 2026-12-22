@@ -32,7 +32,11 @@ _REQUEST_LIMITS = {
     "max_having": 20,
     "max_limit": 5_000,
 }
-_NUMERIC_AGGREGATIONS = frozenset({"sum", "avg", "min", "max"})
+_ADDITIVE_NUMERIC_AGGREGATIONS = frozenset({"sum", "avg"})
+_COMPARABLE_AGGREGATIONS = frozenset({"min", "max"})
+_COMPARABLE_MEASURE_TYPES = frozenset(
+    {"integer", "decimal", "date", "datetime", "timestamptz", "string"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,13 +137,22 @@ def _validate_aggregate_field(
     if aggregation.field is None:
         return None
     field = _root_field(aggregation.field, root_key, root, domain_ir)
-    if aggregation.function in _NUMERIC_AGGREGATIONS and (
+    if aggregation.function in _ADDITIVE_NUMERIC_AGGREGATIONS and (
         not isinstance(field.definition, MeasureDef)
         or field.data_type not in {"integer", "decimal"}
+        or field.definition.non_additive
     ):
         _raise_error(
             "EXPLORATORY_NUMERIC_FIELD_REQUIRED",
-            f"Aggregation '{aggregation.function}' requires an exploratory numeric measure.",
+            f"Aggregation '{aggregation.function}' requires an additive exploratory numeric measure.",
+        )
+    if aggregation.function in _COMPARABLE_AGGREGATIONS and (
+        not isinstance(field.definition, MeasureDef)
+        or field.data_type not in _COMPARABLE_MEASURE_TYPES
+    ):
+        _raise_error(
+            "EXPLORATORY_COMPARABLE_FIELD_REQUIRED",
+            f"Aggregation '{aggregation.function}' requires an exploratory comparable measure.",
         )
     return field
 

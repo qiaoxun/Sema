@@ -175,12 +175,52 @@ class DomainSummaryModel(BaseModel):
     metrics: list[str] = Field(default_factory=list)
 
 
+class ExploratoryDimensionCapabilityModel(BaseModel):
+    """A non-sensitive dimension and its server-derived exploratory operations."""
+
+    name: str
+    type: str
+    functions: list[str] = Field(default_factory=list)
+
+
+class ExploratoryMeasureCapabilityModel(BaseModel):
+    """An enabled measure and its server-derived exploratory aggregations."""
+
+    name: str
+    type: str
+    functions: list[str] = Field(default_factory=list)
+
+
+class ExploratoryEntityCapabilityModel(BaseModel):
+    """An entity effectively available to an authorized exploratory caller."""
+
+    name: str
+    available: Literal[True] = True
+    dimensions: list[ExploratoryDimensionCapabilityModel] = Field(default_factory=list)
+    measures: list[ExploratoryMeasureCapabilityModel] = Field(default_factory=list)
+
+
+class ExploratoryDomainCapabilityModel(BaseModel):
+    """Effective policy limits and entity capabilities for one visible domain."""
+
+    domain: str
+    entities: list[ExploratoryEntityCapabilityModel] = Field(default_factory=list)
+    limits: dict[str, int] = Field(default_factory=dict)
+
+
+class ExploratoryMetadataModel(BaseModel):
+    """Authorized, advisory exploratory-query metadata derived from published IR."""
+
+    domains: list[ExploratoryDomainCapabilityModel] = Field(default_factory=list)
+
+
 class GetModelDetailsResponse(BaseModel):
     """Output schema for get_model_details."""
 
     domains: list[DomainSummaryModel] = Field(default_factory=list)
     entities: list[EntityDetailModel] = Field(default_factory=list)
     metrics: list[MetricDetailModel] = Field(default_factory=list)
+    exploratory: ExploratoryMetadataModel | None = None
 
 
 class LookupDimensionValuesRequest(_StrictAgentRequest):

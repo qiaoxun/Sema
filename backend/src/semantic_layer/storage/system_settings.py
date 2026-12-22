@@ -283,6 +283,13 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         "hot",
         "Roles permitted to bypass mandatory partition filter range limits.",
     ),
+    _spec(
+        "exploratory_query_roles",
+        "auth",
+        "string_list",
+        "hot",
+        "Roles permitted to execute unverified exploratory aggregation queries.",
+    ),
     # Query & Pools (mixed hot + restart_required)
     _spec(
         "strict_readonly_check",

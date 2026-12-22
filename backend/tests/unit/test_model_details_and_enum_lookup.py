@@ -16,6 +16,8 @@ from semantic_layer.domain.yaml_schema import (
     DimensionDef,
     DomainBundle,
     EntityDef,
+    EntityExploratoryPolicy,
+    ExploratoryQueryPolicy,
     MeasureDef,
     MetricDef,
     PartitionConfig,
@@ -548,6 +550,69 @@ async def test_model_details_unknown_entity_and_metric_include_fuzzy_suggestions
     assert exc_met.value.error.error_code == "UNKNOWN_METRIC"
     assert exc_met.value.error.http_status == 422
     assert "valid_gmv" in exc_met.value.error.suggested_fix
+
+
+@pytest.mark.asyncio
+async def test_model_details_exposes_effective_exploratory_metadata_only_to_authorized_callers() -> None:
+    bundle = _sales_bundle()
+    bundle.exploratory_queries = ExploratoryQueryPolicy(
+        enabled=True,
+        allowed_roles=["explorer"],
+        max_aggregations=3,
+        max_limit=100,
+    )
+    sales_order = bundle.entities[0]
+    sales_order.exploratory = EntityExploratoryPolicy(enabled=True)
+    sales_order.measures[0].allow_exploratory = True
+    sales_order.measures.append(
+        MeasureDef(
+            name="ending_balance",
+            column="ending_balance",
+            type="decimal",
+            allow_exploratory=True,
+            non_additive=True,
+        )
+    )
+    sales_order.dimensions[2].sensitivity = "pii"
+    cache = await _make_cache([bundle])
+    service = ModelDetailsService(cache)
+
+    authorized = _caller(roles=("explorer",)).model_copy(
+        update={"can_execute_exploratory_query": True}
+    )
+    response = await service.get_details(
+        GetModelDetailsRequest(domain="sales", entity_names=["sales_order"]), authorized
+    )
+
+    assert response.exploratory is not None
+    exploratory_domain = response.exploratory.domains[0]
+    assert exploratory_domain.limits["max_aggregations"] == 3
+    assert exploratory_domain.limits["max_limit"] == 100
+    assert exploratory_domain.limits["max_join_depth"] == 8
+    entity = exploratory_domain.entities[0]
+    assert entity.name == "sales_order"
+    assert entity.available is True
+    assert [item.name for item in entity.dimensions] == ["order_date", "region"]
+    assert entity.dimensions[0].functions == [
+        "group_by", "filter", "count_non_null", "count_distinct", "time"
+    ]
+    assert entity.dimensions[1].functions == [
+        "group_by", "filter", "count_non_null", "count_distinct"
+    ]
+    assert [(item.name, item.functions) for item in entity.measures] == [
+        ("total_amount", ["count_non_null", "count_distinct", "sum", "avg", "min", "max"]),
+        ("ending_balance", ["count_non_null", "count_distinct", "min", "max"]),
+    ]
+
+    unauthorized = _caller(roles=("analyst",)).model_copy(
+        update={"can_execute_exploratory_query": True}
+    )
+    hidden_response = await service.get_details(
+        GetModelDetailsRequest(domain="sales", entity_names=["sales_order"]), unauthorized
+    )
+    assert hidden_response.exploratory is None
+    assert "secret_margin" not in response.model_dump_json()
+    assert "city" not in response.exploratory.model_dump_json()
 
 
 # ---------------------------------------------------------------------------

@@ -49,6 +49,13 @@ def _ir(**overrides: object):
                         "column": "private_amount",
                         "type": "decimal",
                     },
+                    {
+                        "name": "ending_balance",
+                        "column": "ending_balance",
+                        "type": "decimal",
+                        "allow_exploratory": True,
+                        "non_additive": True,
+                    },
                 ],
                 "dimensions": [
                     {"name": "id", "column": "id", "type": "integer"},
@@ -104,6 +111,29 @@ def _query(**overrides: object) -> ExploratoryQueryDSL:
 
 def _error_code(exc: pytest.ExceptionInfo[DSLValidationError]) -> str:
     return exc.value.error.error_code
+
+
+def test_non_additive_measure_rejects_sum_but_allows_min_and_max() -> None:
+    sum_query = _query(
+        aggregations=[
+            {"function": "sum", "field": "orders.ending_balance", "alias": "total"}
+        ]
+    )
+    with pytest.raises(DSLValidationError) as exc:
+        ExploratoryQueryValidator.validate(sum_query, _ir(), _caller())
+    assert _error_code(exc) == "EXPLORATORY_NUMERIC_FIELD_REQUIRED"
+
+    for function in ("min", "max"):
+        query = _query(
+            aggregations=[
+                {
+                    "function": function,
+                    "field": "orders.ending_balance",
+                    "alias": "balance",
+                }
+            ]
+        )
+        ExploratoryQueryValidator.validate(query, _ir(), _caller())
 
 
 @pytest.mark.parametrize(
