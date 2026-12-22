@@ -31,6 +31,7 @@ EXPECTED_PRD_TOOLS = {
     "get_model_details",
     "lookup_dimension_values",
     "execute_semantic_query",
+    "execute_exploratory_query",
     "explain_query_lineage",
 }
 

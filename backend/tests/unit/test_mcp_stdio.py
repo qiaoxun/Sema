@@ -5,7 +5,6 @@ from typing import Any
 import httpx
 import jwt
 import pytest
-
 from semantic_layer.mcp_stdio import (
     StdioConfig,
     build_local_caller_context,
@@ -138,13 +137,25 @@ async def test_proxy_mcp_server_forwards_tool_call_with_bearer_auth() -> None:
         )
     ]
 
+    exploratory_dsl = {"domain": "sales", "root_entity": "orders"}
+    _, exploratory_structured_content = await mcp.call_tool(
+        "execute_exploratory_query", {"dsl": exploratory_dsl}
+    )
+    assert exploratory_structured_content == {"ok": True, "rows": [{"gmv": 42}]}
+    assert captured_requests[-1] == (
+        "POST",
+        "/api/v1/agent/tools/execute_exploratory_query",
+        "Bearer jwt-token-123",
+        exploratory_dsl,
+    )
+
     _, search_structured_content = await mcp.call_tool(
         "search_semantic_assets",
         {"query": "revenue", "domain": "finance", "top_k": 3},
     )
     assert search_structured_content == {"ok": True, "rows": [{"gmv": 42}]}
-    assert len(captured_requests) == 2
-    assert captured_requests[1] == (
+    assert len(captured_requests) == 3
+    assert captured_requests[2] == (
         "POST",
         "/api/v1/agent/tools/search_semantic_assets",
         "Bearer jwt-token-123",
