@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -91,7 +92,11 @@ def _request() -> ExploratoryQueryDSL:
         {
             "domain": "integration_sales",
             "root_entity": "orders",
-            "purpose": {"user_question": "Revenue by region", "reason": "integration test"},
+            "purpose": {
+                "user_question": "Revenue by region",
+                "reason": "integration test",
+                "considered_metrics": [],
+            },
             "aggregations": [{"function": "sum", "field": "orders.amount", "alias": "total"}],
             "dimensions": ["orders.region"],
             "limit": 10,
@@ -129,6 +134,7 @@ async def test_exploratory_execution_enforces_rls_and_mandatory_filters(
         user_id="integration-analyst",
         roles=("analyst",),
         can_execute_exploratory_query=True,
+        trace_id="trace-integration-exploratory-001",
     )
     domain_ir = _domain_ir()
     validated = ExploratoryQueryValidator.validate(_request(), domain_ir, caller)
@@ -139,6 +145,9 @@ async def test_exploratory_execution_enforces_rls_and_mandatory_filters(
         compiled, PostgreSQLAdapter(database_connection), grants=["SELECT"]
     )
 
-    assert result["rows"] == [{"region": "east", "total": 100}, {"region": "west", "total": 50}]
+    assert result["rows"] == [
+        {"region": "east", "total": Decimal(100)},
+        {"region": "west", "total": Decimal(50)},
+    ]
     assert "exclude_test_orders" in validated.mandatory_filter_names
     assert any(item["policy"] == "tenant_isolation" for item in compiled.audit_metadata)

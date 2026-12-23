@@ -110,7 +110,12 @@ class ExploratoryCompilerPipeline:
             condition = self._aggregate_condition(aggregate.filters, join_plan, bind_ctx)
             expression = self._aggregate_expression(aggregate.raw.function, aggregate.field, condition, join_plan)
             projections.append(expression.as_(aggregate.raw.alias))
-            output_type = "integer" if aggregate.raw.function.startswith("count_") else (aggregate.field.data_type if aggregate.field else "integer")
+            if aggregate.raw.function.startswith("count_"):
+                output_type = "integer"
+            elif aggregate.raw.function == "avg" and aggregate.field and aggregate.field.data_type == "integer":
+                output_type = "decimal"
+            else:
+                output_type = aggregate.field.data_type if aggregate.field else "integer"
             columns.append(OutputColumnSpec(aggregate.raw.alias, output_type, "metric"))
 
         root_table = _table_expr_for_node(join_plan.root, {}, dialect).as_(join_plan.root_alias)

@@ -290,3 +290,79 @@ async def test_equivalent_shape_with_different_values_shares_a_value_free_audit_
     assert raised.value.error_code == "WAREHOUSE_EXECUTION_ERROR"
     assert len(audit.events) == 1
     assert audit.events[0].status == "db_error"
+
+
+@pytest.mark.asyncio
+async def test_authorization_runs_before_adapter_resolution_and_fingerprints_differ_by_semantics() -> None:
+    adapter, audit = _Adapter(), _Audit()
+    resolver = _Resolver(adapter)
+    bundle = DomainBundle.model_validate(
+        {
+            "version": "1",
+            "domain": "sales",
+            "datasource": "analytics",
+            "exploratory_queries": {"enabled": True, "allowed_roles": ["analyst"]},
+            "entities": [
+                {
+                    "name": "orders",
+                    "primary_key": "id",
+                    "physical_source": {"table": "fact_orders"},
+                    "exploratory": {"enabled": True},
+                    "measures": [
+                        {"name": "amount", "column": "amount", "type": "decimal", "allow_exploratory": True},
+                        {"name": "discount", "column": "discount", "type": "decimal", "allow_exploratory": True},
+                    ],
+                    "dimensions": [{"name": "region", "column": "region", "type": "string"}],
+                }
+            ],
+        }
+    )
+    ir = build_domain_ir(bundle, tenant_id="tenant-a")
+    cache = DomainIRCache(
+        store=_Store(
+            DomainSnapshot(
+                domain="sales",
+                version_id="00000000-0000-0000-0000-000000000002",
+                compiled_ir=ir.to_dict(),
+                tenant_id="tenant-a",
+            )
+        ),
+        listen_dsn=None,
+    )
+    await cache.warm_up()
+    service = AgentToolService(ir_cache=cache, adapter_resolver=resolver, audit_sink=audit)
+
+    with pytest.raises(AgentServiceError) as raised:
+        await service.execute_exploratory_query(
+            _request(), _caller(can_execute_exploratory_query=False)
+        )
+    assert raised.value.error_code == "EXPLORATORY_CAPABILITY_REQUIRED"
+    assert resolver.calls == []
+
+    first_req = _request(dry_run=True)
+    second_req = _request(dry_run=True)
+    second_req["aggregations"] = [
+        {"function": "min", "field": "orders.discount", "alias": "total"}
+    ]
+    await service.execute_exploratory_query(first_req, _caller())
+    await service.execute_exploratory_query(second_req, _caller())
+    assert audit.events[-2].request_fingerprint != audit.events[-1].request_fingerprint
+
+
+@pytest.mark.asyncio
+async def test_non_mapping_and_invalid_json_body_are_audited_with_clear_error() -> None:
+    audit = _Audit()
+    service = await _service(_Adapter(), audit)
+
+    with pytest.raises(AgentServiceError) as non_obj:
+        await service.execute_exploratory_query(["not", "an", "object"], _caller())
+    assert non_obj.value.error_code == "INVALID_EXPLORATORY_DSL"
+    assert "JSON object" in non_obj.value.error.message
+
+    with pytest.raises(AgentServiceError) as bad_json:
+        await service.execute_exploratory_query(
+            None, _caller(), body_error="Request body must be valid JSON."
+        )
+    assert bad_json.value.error_code == "INVALID_EXPLORATORY_DSL"
+    assert "valid JSON" in bad_json.value.error.message
+    assert len(audit.events) == 2

@@ -89,7 +89,7 @@ class PartitionGuard:
                         "max_range_days": max_range_days,
                     },
                     suggested_fix=(
-                        f"Reduce the range to {partition.max_range_days} days or request "
+                        f"Reduce the range to {max_range_days} days or request "
                         "an authorized unbounded partition scan."
                     ),
                 )

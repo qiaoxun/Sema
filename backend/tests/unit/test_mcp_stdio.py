@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 import jwt
 import pytest
+
 from semantic_layer.mcp_stdio import (
     StdioConfig,
     build_local_caller_context,

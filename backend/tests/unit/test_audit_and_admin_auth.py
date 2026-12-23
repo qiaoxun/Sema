@@ -144,6 +144,7 @@ class _FakeAuditRow:
     row_count: int | None
     is_truncated: bool | None
     created_at: datetime
+    request_fingerprint: str | None = None
 
 
 @dataclass
@@ -174,6 +175,7 @@ class _FakeCursor:
                 domain_name,
                 datasource_name,
                 request_dsl_json,
+                request_fingerprint,
                 compiled_sql,
                 status,
                 error_code,
@@ -196,6 +198,7 @@ class _FakeCursor:
                         if isinstance(request_dsl_json, str)
                         else request_dsl_json
                     ),
+                    request_fingerprint=request_fingerprint,
                     compiled_sql=compiled_sql,
                     status=status,
                     error_code=error_code,
@@ -231,6 +234,7 @@ class _FakeCursor:
                     r.domain_name,
                     r.datasource_name,
                     r.request_dsl,
+                    r.request_fingerprint,
                     r.compiled_sql,
                     r.status,
                     r.error_code,

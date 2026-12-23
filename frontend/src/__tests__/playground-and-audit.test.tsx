@@ -622,6 +622,18 @@ describe('Agent Playground & Query Audit Console', () => {
     expect(within(table).getByRole('cell', { name: '42' })).toBeVisible();
     expect(screen.getByTestId('unverified-governance-banner')).toBeVisible();
 
+    // Selecting a measure in Visual mode must emit a qualified entity.field name.
+    const agg0 = screen.getByTestId('exploratory-aggregate-0');
+    await user.selectOptions(within(agg0).getByLabelText('Field'), 'orders.amount');
+    await user.click(screen.getByTestId('exploratory-dry-run-btn'));
+    await waitFor(() => {
+      expect(exploratoryPayload).toMatchObject({
+        aggregations: [
+          expect.objectContaining({ field: 'orders.amount', function: 'sum' }),
+        ],
+      });
+    });
+
     await user.click(screen.getByTestId('playground-mode-governed'));
     expect(await screen.findByTestId('dsl-metric-chip-net_revenue')).toBeInTheDocument();
   });

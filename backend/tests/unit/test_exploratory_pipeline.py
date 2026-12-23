@@ -73,3 +73,25 @@ def test_applies_injected_root_rls_in_the_scan_where_clause():
     )
     assert '"t_orders"."tenant_id" = %s' in compiled.sql
     assert compiled.bind_params == ["west", False, "tenant-a", 1]
+
+
+def test_avg_on_integer_measure_reports_decimal_output_type():
+    ir = build_domain_ir(DomainBundle.model_validate({
+        "version": "1", "domain": "sales", "datasource": "analytics",
+        "exploratory_queries": {"enabled": True, "allowed_roles": ["analyst"]},
+        "entities": [{"name": "orders", "primary_key": "id", "physical_source": {"table": "fact_orders"},
+            "exploratory": {"enabled": True},
+            "measures": [{"name": "qty", "column": "qty", "type": "integer", "allow_exploratory": True}],
+            "dimensions": [{"name": "region", "column": "region", "type": "string"}]}]
+    }))
+    request = {
+        "domain": "sales", "root_entity": "orders",
+        "purpose": {"user_question": "q", "reason": "r", "considered_metrics": []},
+        "aggregations": [{"function": "avg", "field": "orders.qty", "alias": "avg_qty"}],
+        "dimensions": ["orders.region"], "limit": 10,
+    }
+    context = SimpleNamespace(can_execute_exploratory_query=True, roles=("analyst",), allow_unbounded_partition_scan=False)
+    validated = ExploratoryQueryValidator.validate(ExploratoryQueryDSL.model_validate(request), ir, context)
+    compiled = ExploratoryCompilerPipeline().compile(validated, ir, caller_context=context)
+    agg_col = next(col for col in compiled.columns if col.name == "avg_qty")
+    assert agg_col.type == "decimal"

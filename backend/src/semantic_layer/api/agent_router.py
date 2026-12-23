@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -168,16 +168,19 @@ async def execute_exploratory_query(
     caller: Annotated[CallerContext, Depends(require_caller_context)],
 ) -> Any:
     """Compile and execute an explicitly unverified aggregate query from raw JSON."""
+    body_error: str | None = None
     try:
-        raw_body = await request.json()
+        raw_body: Any = await request.json()
     except ValueError:
-        raw_body = {}
-    raw_payload = dict(raw_body) if isinstance(raw_body, Mapping) else {}
+        raw_body = None
+        body_error = "Request body must be valid JSON."
     return await _invoke_agent_tool(
         request,
         response,
         caller,
-        lambda svc: svc.execute_exploratory_query(raw_payload, caller),
+        lambda svc: svc.execute_exploratory_query(
+            raw_body, caller, body_error=body_error
+        ),
     )
 
 

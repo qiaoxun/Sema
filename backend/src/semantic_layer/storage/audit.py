@@ -20,10 +20,10 @@ logger = structlog.get_logger(__name__)
 _INSERT_AUDIT_SQL = """
 INSERT INTO query_audit_logs (
     query_id, trace_id, tenant_id, user_id, tool_name,
-    domain_name, datasource_name, request_dsl, compiled_sql,
+    domain_name, datasource_name, request_dsl, request_fingerprint, compiled_sql,
     status, error_code, compile_ms, exec_ms, row_count, is_truncated
 )
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (query_id, created_at) DO NOTHING
 """
 
@@ -148,6 +148,7 @@ class AsyncPostgresAuditSink:
                 ev.domain_name,
                 ev.datasource,
                 json.dumps(ev.request_payload, separators=(",", ":"), default=str),
+                ev.request_fingerprint,
                 ev.compiled_sql,
                 ev.status,
                 ev.error_code,
@@ -195,6 +196,7 @@ class AuditLogEntry(BaseModel):
     domain_name: str | None = None
     datasource_name: str | None = None
     request_dsl: dict[str, Any] | None = None
+    request_fingerprint: str | None = None
     compiled_sql: str | None = None
     status: str
     error_code: str | None = None
@@ -258,7 +260,7 @@ class PostgresAuditQueryStore:
         count_sql = f"SELECT COUNT(*) FROM query_audit_logs {where_sql}"
         select_sql = (
             "SELECT query_id, trace_id, tenant_id, user_id, tool_name, "
-            "domain_name, datasource_name, request_dsl, compiled_sql, "
+            "domain_name, datasource_name, request_dsl, request_fingerprint, compiled_sql, "
             "status, error_code, db_error_code, compile_ms, exec_ms, "
             "row_count, is_truncated, created_at "
             f"FROM query_audit_logs {where_sql} "
@@ -295,6 +297,7 @@ def _row_to_entry(row: tuple[Any, ...], *, can_view_compiled_sql: bool) -> Audit
         domain_name,
         datasource_name,
         raw_request_dsl,
+        request_fingerprint,
         raw_compiled_sql,
         status_val,
         error_code,
@@ -322,6 +325,7 @@ def _row_to_entry(row: tuple[Any, ...], *, can_view_compiled_sql: bool) -> Audit
         domain_name=domain_name,
         datasource_name=datasource_name,
         request_dsl=request_dsl,
+        request_fingerprint=request_fingerprint,
         compiled_sql=raw_compiled_sql if can_view_compiled_sql else None,
         status=str(status_val),
         error_code=error_code,

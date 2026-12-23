@@ -178,6 +178,47 @@ def _request_fingerprint(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _semantic_exploratory_fingerprint(dsl: ExploratoryQueryDSL) -> str:
+    """Return a value-free semantic fingerprint of a validated exploratory DSL."""
+    semantic_shape = {
+        "domain": dsl.domain,
+        "root_entity": dsl.root_entity,
+        "aggregations": sorted(
+            (
+                {
+                    "function": agg.function,
+                    "field": agg.field,
+                    "filters": sorted(
+                        ({"field": flt.field, "operator": flt.operator} for flt in agg.filters),
+                        key=lambda item: (item["field"], item["operator"]),
+                    ),
+                }
+                for agg in dsl.aggregations
+            ),
+            key=lambda item: (item["function"], item["field"] or "", json.dumps(item["filters"], sort_keys=True)),
+        ),
+        "dimensions": sorted(dsl.dimensions),
+        "time_dimension": (
+            {
+                "name": dsl.time_dimension.name,
+                "granularity": dsl.time_dimension.granularity,
+            }
+            if dsl.time_dimension is not None
+            else None
+        ),
+        "filters": sorted(
+            ({"field": flt.field, "operator": flt.operator} for flt in dsl.filters),
+            key=lambda item: (item["field"], item["operator"]),
+        ),
+        "having": sorted(
+            ({"field": flt.field, "operator": flt.operator} for flt in dsl.having),
+            key=lambda item: (item["field"], item["operator"]),
+        ),
+    }
+    canonical = json.dumps(semantic_shape, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class AgentServiceError(Exception):
     """Unified service error carrying a SelfHealingError payload + trace_id."""
 
@@ -765,8 +806,10 @@ class AgentToolService:
 
     async def execute_exploratory_query(
         self,
-        raw_payload: Mapping[str, Any],
+        raw_payload: Any,
         caller: CallerContext,
+        *,
+        body_error: str | None = None,
     ) -> ExecuteExploratoryQueryResponse:
         """Validate, compile, execute, and audit one explicitly unverified aggregate query."""
         query_id = f"qry_{uuid.uuid4().hex}"
@@ -783,6 +826,26 @@ class AgentToolService:
         exec_ms: int | None = None
 
         try:
+            if body_error is not None:
+                raise AgentServiceError.sanitized(
+                    error_code="INVALID_EXPLORATORY_DSL",
+                    http_status=422,
+                    retryable_by_agent=True,
+                    message=body_error,
+                    details={},
+                    suggested_fix="Send a valid JSON object matching ExploratoryQueryDSL.",
+                    trace_id=trace_id,
+                )
+            if not isinstance(raw_payload, Mapping):
+                raise AgentServiceError.sanitized(
+                    error_code="INVALID_EXPLORATORY_DSL",
+                    http_status=422,
+                    retryable_by_agent=True,
+                    message="Request body must be a JSON object.",
+                    details={},
+                    suggested_fix="Send a JSON object matching ExploratoryQueryDSL.",
+                    trace_id=trace_id,
+                )
             try:
                 dsl = ExploratoryQueryDSL.model_validate(raw_payload)
             except ValidationError as exc:
@@ -804,36 +867,36 @@ class AgentToolService:
                     trace_id=trace_id,
                 ) from exc
 
+            fingerprint = _semantic_exploratory_fingerprint(dsl)
             domain_ir = self._ir_resolver.resolve_visible_domains(dsl.domain, caller)[0]
             domain_name = domain_ir.domain
             datasource = domain_ir.datasource
-            adapter: AsyncSQLAdapter | None = None
-            grants: Iterable[str] | None = None
-            if self._adapter_resolver is not None:
-                adapter, dialect, grants = await self._adapter_resolver.resolve_adapter(
-                    datasource
-                )
-            elif not dsl.dry_run:
-                raise AgentServiceError.sanitized(
-                    error_code="WAREHOUSE_EXECUTION_ERROR",
-                    http_status=502,
-                    retryable_by_agent=False,
-                    message="Warehouse adapter resolver is not configured.",
-                    details={"datasource": datasource},
-                    suggested_fix="Contact an administrator to configure datasource connections.",
-                    trace_id=trace_id,
-                )
 
             compile_start = time.perf_counter()
             try:
+                # Authorize and validate against published IR before resolving warehouse adapters.
+                validated = ExploratoryQueryValidator.validate(dsl, domain_ir, caller)
+                adapter: AsyncSQLAdapter | None = None
+                grants: Iterable[str] | None = None
+                if self._adapter_resolver is not None:
+                    adapter, dialect, grants = await self._adapter_resolver.resolve_adapter(
+                        datasource
+                    )
+                elif not dsl.dry_run:
+                    raise AgentServiceError.sanitized(
+                        error_code="WAREHOUSE_EXECUTION_ERROR",
+                        http_status=502,
+                        retryable_by_agent=False,
+                        message="Warehouse adapter resolver is not configured.",
+                        details={"datasource": datasource},
+                        suggested_fix="Contact an administrator to configure datasource connections.",
+                        trace_id=trace_id,
+                    )
                 with trace_span(
                     "compile",
                     trace_id=trace_id,
                     attributes={"query_type": "exploratory", "dialect": dialect},
                 ):
-                    validated = ExploratoryQueryValidator.validate(
-                        dsl, domain_ir, caller
-                    )
                     compiled = await self._compute_executor.run(
                         self._exploratory_compiler_pipeline.compile,
                         validated,
@@ -875,6 +938,12 @@ class AgentToolService:
             refs.extend(
                 item.dimension_ref
                 for item in validated.where_filters
+                if item.dimension_ref is not None
+            )
+            refs.extend(
+                item.dimension_ref
+                for aggregate in validated.aggregations
+                for item in aggregate.filters
                 if item.dimension_ref is not None
             )
             join_paths = sorted(

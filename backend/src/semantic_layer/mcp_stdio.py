@@ -264,7 +264,15 @@ def create_proxy_mcp_server(
 
     @mcp.tool()
     async def execute_exploratory_query(dsl: dict[str, Any]) -> dict[str, Any]:
-        """Compile and execute an explicitly unverified aggregate query."""
+        """Compile and execute an explicitly unverified ad hoc aggregate query.
+
+        Workflow guidance:
+        1. Call search_semantic_assets first and prefer governed metrics when one fits.
+        2. Use this tool only when no governed metric answers the question.
+        3. Select a single explicit exploratory-enabled root_entity.
+        4. Use only fields and relationships returned as exploratory-compatible by get_model_details.
+        5. Always explain to the user that the result is an unverified temporary calculation.
+        """
         return await _forward_tool_call(
             config,
             "execute_exploratory_query",

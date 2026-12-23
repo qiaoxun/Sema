@@ -319,9 +319,11 @@ async function installApiMocks(page: Page) {
           domains: [
             {
               domain: 'commerce',
+              limits: {},
               entities: [
                 {
                   name: 'orders',
+                  available: true,
                   dimensions: [{ name: 'region', type: 'string', functions: ['count_non_null', 'count_distinct'] }],
                   measures: [{ name: 'net_amount', type: 'decimal', functions: ['sum', 'avg', 'min', 'max', 'count_non_null', 'count_distinct'] }],
                 },
@@ -361,7 +363,7 @@ async function installApiMocks(page: Page) {
           aggregations: [{ function: 'sum', field: 'orders.net_amount', alias: 'total', filters: [] }],
           filters: [], having: [], order_by: [], limit: 10,
         },
-        columns: [{ name: 'region', type: 'string', role: 'dimension' }, { name: 'total', type: 'decimal', role: 'metric' }],
+        columns: [{ name: 'region', type: 'string', role: 'dimension' }, { name: 'total', type: 'decimal', role: 'aggregation' }],
         rows: payload.dry_run ? [] : [{ region: 'EAST', total: 128500.5 }],
         row_count: payload.dry_run ? 0 : 1,
         is_truncated: false,
