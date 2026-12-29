@@ -268,10 +268,46 @@ export function executeSemanticQuery(
 export function executeExploratoryQuery(
   payload: ExploratoryQueryDSL,
 ): Promise<ExecuteExploratoryQueryResponse> {
-  return apiFetch<ExecuteExploratoryQueryResponse>(
-    '/api/v1/agent/tools/execute_exploratory_query',
-    { method: 'POST', body: JSON.stringify(payload) },
-  );
+  return apiFetch<ExecuteExploratoryQueryResponse>('/api/v1/agent/tools/execute_exploratory_query', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface ExplainQueryLineageResponse {
+  query_id: string;
+  trace_id: string | null;
+  status: string;
+  lineage: {
+    tool_name?: string | null;
+    domain?: string | null;
+    datasource?: string | null;
+    status?: string | null;
+    governance_status?: string | null;
+    physical_tables?: string[];
+    metric_definitions?: Record<string, string>;
+    applied_filters?: string[];
+    join_paths?: string[];
+    mandatory_filter_policies?: string[];
+    caveats?: string[];
+    masked_columns?: string[];
+    request_dsl?: Record<string, unknown> | null;
+    compiled_sql?: string | null;
+    compile_ms?: number | null;
+    exec_ms?: number | null;
+    row_count?: number | null;
+    is_truncated?: boolean | null;
+    error_code?: string | null;
+    created_at?: string | null;
+    root_entity?: string;
+  };
+}
+
+export function explainQueryLineage(queryId: string): Promise<ExplainQueryLineageResponse> {
+  return apiFetch<ExplainQueryLineageResponse>('/api/v1/agent/tools/explain_query_lineage', {
+    method: 'POST',
+    body: JSON.stringify({ query_id: queryId }),
+  });
 }
 
 export function useSearchSemanticAssetsMutation(

@@ -9,6 +9,8 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+from semantic_layer.auth.cls import MaskStrategy, mask_value
+
 MAX_PAYLOAD_BYTES = 65_536
 MAX_CELL_CHARS = 8_192
 TRUNCATION_SUFFIX = "...[truncated]"
@@ -95,7 +97,12 @@ class ResultFormatter:
                 f"max_payload_bytes must be between 1 and {MAX_PAYLOAD_BYTES}"
             )
 
-    def format(self, rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    def format(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+        *,
+        mask_strategies: Mapping[str, MaskStrategy] | None = None,
+    ) -> dict[str, Any]:
         output: list[dict[str, Any]] = []
         used_bytes = 0
         is_truncated = False
@@ -109,6 +116,10 @@ class ResultFormatter:
             row = _json_value(raw_row)
             if not isinstance(row, dict):
                 raise TypeError("result rows must be mappings")
+            if mask_strategies:
+                for col_name, strategy in mask_strategies.items():
+                    if col_name in row:
+                        row[col_name] = mask_value(row[col_name], strategy)
             row_size = _row_bytes(row)
             if used_bytes + row_size > self.max_payload_bytes:
                 if not output:

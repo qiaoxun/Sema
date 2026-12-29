@@ -132,6 +132,7 @@ def _build_agent_service(
     compute_executor: ComputeExecutor,
     pool_manager: WarehouseAdapterResolver | None = None,
     audit_sink: AuditSink | None = None,
+    audit_query_store: PostgresAuditQueryStore | None = None,
 ) -> tuple[AgentToolService, EmbeddingClient, InMemoryRateLimiter]:
     """Assemble the unified AgentToolService with retrieval, execution, and audit dependencies."""
     embedding_client = EmbeddingClient.from_settings(active_settings)
@@ -164,6 +165,7 @@ def _build_agent_service(
         ),
         adapter_resolver=pool_manager,
         audit_sink=audit_sink,
+        audit_query_store=audit_query_store,
     )
     return service, embedding_client, rate_limiter
 
@@ -353,6 +355,7 @@ def create_app(
                 compute_executor=compute_executor,
                 pool_manager=pool_manager,
                 audit_sink=audit_sink,
+                audit_query_store=audit_query_store,
             )
             model_publisher = ModelPublisher(
                 meta_db,

@@ -26,6 +26,7 @@ from semantic_layer.auth.context import (
     require_caller_context,
 )
 from semantic_layer.config import Settings
+from semantic_layer.domain.promoter import PromotionPreview, synthesize_promotion
 from semantic_layer.execution.drivers._common import maybe_await
 from semantic_layer.execution.executor import ReadOnlyViolation
 from semantic_layer.execution.pool_manager import (
@@ -44,6 +45,7 @@ from semantic_layer.storage.datasources import (
     DatasourceRecord,
     DatasourceUpdateInput,
 )
+from semantic_layer.storage.drift import DriftReport, build_drift_report
 from semantic_layer.storage.mcp_tokens import (
     MCP_TOKEN_EXPIRY_TTL_SEC,
     McpTokenAlreadyRevokedError,
@@ -62,10 +64,15 @@ from semantic_layer.storage.publisher import (
     DomainNotFoundError,
     DomainSummary,
     DomainTenantForbiddenError,
+    ModelDraftResult,
+    ModelVersionDetail,
+    ModelVersionDiff,
     ModelVersionSummary,
     PublishDatasourceNotFoundError,
+    PublishError,
     PublishResult,
     PublishValidationError,
+    VersionNotFoundError,
 )
 from semantic_layer.storage.system_settings import (
     SYSTEM_SETTINGS_AUDIT_ACTION,
@@ -610,6 +617,353 @@ async def publish_model(
 
     await _refresh_ir_cache_best_effort(request, domain)
     return result
+
+
+@router.get("/models/{domain}/versions/{version_num}", response_model=ModelVersionDetail)
+async def get_model_version(
+    domain: str,
+    version_num: int,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> ModelVersionDetail:
+    """Fetch full YAML bundle and compiled IR for a specific domain version."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+    try:
+        detail = await model_publisher.get_version(domain, version_num)
+    except VersionNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "VERSION_NOT_FOUND", "message": str(exc)},
+        ) from exc
+    if detail.tenant_id is not None:
+        assert_tenant_access(caller, detail.tenant_id, settings=settings)
+    return detail
+
+
+@router.put("/models/{domain}/draft", response_model=ModelDraftResult)
+async def save_model_draft(
+    domain: str,
+    payload: ModelPublishRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> ModelDraftResult:
+    """Save a draft model version without affecting the active published IR."""
+    _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+    if payload.tenant_id is not None and payload.tenant_id != caller.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "TENANT_FORBIDDEN", "message": "Cannot save draft for another tenant"},
+        )
+    try:
+        return await model_publisher.save_draft(
+            domain,
+            payload.files,
+            created_by=caller.user_id,
+            tenant_id=caller.tenant_id,
+            datasource_id=payload.datasource_id,
+        )
+    except DomainTenantForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "TENANT_FORBIDDEN", "message": str(exc)},
+        ) from exc
+    except PublishDatasourceNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "DATASOURCE_NOT_FOUND", "message": str(exc)},
+        ) from exc
+
+
+class DraftPublishRequest(BaseModel):
+    """Payload to validate and promote an existing draft version to published."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version_num: int = Field(ge=1)
+
+
+@router.post("/models/{domain}/draft/publish", response_model=PublishResult)
+async def publish_model_draft(
+    domain: str,
+    payload: DraftPublishRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> PublishResult | JSONResponse:
+    """Validate and publish a stored draft version."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+    try:
+        detail = await model_publisher.get_version(domain, payload.version_num)
+        if detail.tenant_id is not None:
+            assert_tenant_access(caller, detail.tenant_id, settings=settings)
+        result = await model_publisher.publish_draft(
+            domain,
+            payload.version_num,
+            created_by=caller.user_id,
+            tenant_id=detail.tenant_id or caller.tenant_id,
+        )
+    except VersionNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "VERSION_NOT_FOUND", "message": str(exc)},
+        ) from exc
+    except PublishValidationError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"error_code": "MODEL_VALIDATION_FAILED", **exc.validation_result.to_dict()},
+        )
+    except DomainTenantForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "TENANT_FORBIDDEN", "message": str(exc)},
+        ) from exc
+    except PublishError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error_code": "INVALID_VERSION_STATE", "message": str(exc)},
+        ) from exc
+    await _refresh_ir_cache_best_effort(request, domain)
+    return result
+
+
+@router.get("/models/{domain}/diff", response_model=ModelVersionDiff)
+async def diff_model_versions(
+    domain: str,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+    from_version: Annotated[int, Query(alias="from", ge=1)],
+    to_version: Annotated[int, Query(alias="to", ge=1)],
+) -> ModelVersionDiff:
+    """Compute unified YAML and structured semantic diffs between two versions."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+    try:
+        left = await model_publisher.get_version(domain, from_version)
+        if left.tenant_id is not None:
+            assert_tenant_access(caller, left.tenant_id, settings=settings)
+        return await model_publisher.diff_versions(domain, from_version, to_version)
+    except VersionNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "VERSION_NOT_FOUND", "message": str(exc)},
+        ) from exc
+
+
+class ModelRollbackRequest(BaseModel):
+    """Payload for rolling back a domain's active published version."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_version_num: int = Field(ge=1)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/models/{domain}/rollback", response_model=PublishResult)
+async def rollback_model(
+    domain: str,
+    payload: ModelRollbackRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> PublishResult:
+    """Atomically roll back a domain to an earlier published/archived version."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+    try:
+        detail = await model_publisher.get_version(domain, payload.target_version_num)
+        if detail.tenant_id is not None:
+            assert_tenant_access(caller, detail.tenant_id, settings=settings)
+        result = await model_publisher.rollback(
+            domain,
+            payload.target_version_num,
+            acted_by=caller.user_id,
+            tenant_id=detail.tenant_id or caller.tenant_id,
+        )
+    except VersionNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "VERSION_NOT_FOUND", "message": str(exc)},
+        ) from exc
+    except DomainTenantForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "TENANT_FORBIDDEN", "message": str(exc)},
+        ) from exc
+    except PublishError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error_code": "INVALID_VERSION_STATE", "message": str(exc)},
+        ) from exc
+
+    await _refresh_ir_cache_best_effort(request, domain)
+    admin_audit_store = getattr(request.app.state, "admin_audit_store", None)
+    if admin_audit_store is not None:
+        try:
+            await admin_audit_store.record(
+                tenant_id=detail.tenant_id or caller.tenant_id,
+                actor_user_id=caller.user_id,
+                action="model.rollback",
+                target_id=domain,
+                details={
+                    "target_version_num": payload.target_version_num,
+                    "reason": payload.reason,
+                },
+            )
+        except Exception:  # noqa: BLE001 — audit best effort should not undo rollback
+            logger.warning("model_rollback_audit_failed", domain=domain)
+    return result
+
+
+@router.get("/datasources/{datasource_id}/drift", response_model=DriftReport)
+async def get_datasource_drift(
+    datasource_id: UUID,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> DriftReport:
+    """Detect schema drift between a datasource's snapshots and all domains bound to it."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    datasource_store = _require_service(request, "datasource_store", "Datasource store")
+    schema_crawler = _require_service(request, "schema_crawler", "Schema crawler")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+
+    record = await _get_datasource_or_404(datasource_store, datasource_id)
+    assert_tenant_access(caller, record.tenant_id, settings=settings)
+
+    snapshots = await schema_crawler.list_snapshots(datasource_id)
+    domains = (
+        await model_publisher.list_domains()
+        if is_platform_admin(caller, settings)
+        else await model_publisher.list_domains(tenant_id=caller.tenant_id)
+    )
+    domain_irs: dict[str, dict[str, Any]] = {}
+    for dom in domains:
+        if dom.datasource_id != datasource_id or dom.version_num is None:
+            continue
+        detail = await model_publisher.get_version(dom.domain, dom.version_num)
+        domain_irs[dom.domain] = detail.compiled_ir
+    return build_drift_report(domain_irs, snapshots)
+
+
+@router.get("/models/{domain}/drift", response_model=DriftReport)
+async def get_model_drift(
+    domain: str,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> DriftReport:
+    """Detect schema drift for a single published semantic domain."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+    schema_crawler = _require_service(request, "schema_crawler", "Schema crawler")
+
+    domains = await model_publisher.list_domains()
+    matched = next((item for item in domains if item.domain == domain), None)
+    if matched is None or matched.version_num is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "DOMAIN_NOT_FOUND", "message": f"Published domain '{domain}' was not found."},
+        )
+    if matched.tenant_id is not None:
+        assert_tenant_access(caller, matched.tenant_id, settings=settings)
+
+    detail = await model_publisher.get_version(domain, matched.version_num)
+    snapshots = await schema_crawler.list_snapshots(matched.datasource_id)
+    return build_drift_report({domain: detail.compiled_ir}, snapshots)
+
+
+@router.get("/audit/exploratory-candidates")
+async def list_exploratory_candidates(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+    domain_name: str | None = None,
+    tenant_id: str | None = None,
+    min_count: Annotated[int, Query(ge=1, le=1000)] = 1,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+) -> dict[str, Any]:
+    """Cluster repeated successful exploratory queries by semantic request fingerprint."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    audit_query_store = _require_service(request, "audit_query_store", "Audit query store")
+    items = await audit_query_store.query_exploratory_candidates(
+        caller=caller,
+        is_platform_admin=is_platform_admin(caller, settings),
+        tenant_id=tenant_id,
+        domain_name=domain_name,
+        start_time=start_time,
+        end_time=end_time,
+        min_count=min_count,
+        limit=limit,
+    )
+    return {"items": items, "total": len(items)}
+
+
+class PromoteCandidateRequest(BaseModel):
+    """Request to synthesize and optionally save a draft metric/verified query from an exploratory DSL."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sample_dsl: dict[str, Any]
+    metric_name: str | None = None
+    display_name: str | None = None
+    description: str | None = None
+    question: str | None = None
+    include_verified_query: bool = True
+    save_as_draft: bool = True
+
+
+@router.post("/models/{domain}/promote-candidate")
+async def promote_exploratory_candidate(
+    domain: str,
+    payload: PromoteCandidateRequest,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_admin_caller)],
+) -> dict[str, Any]:
+    """Generate a governed metric/verified_query YAML snippet and save as draft (never auto-publishes)."""
+    settings: Settings = _require_service(request, "settings", "Settings")
+    model_publisher = _require_service(request, "model_publisher", "Model publisher")
+    try:
+        exported = await model_publisher.export_domain(domain)
+    except DomainNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "DOMAIN_NOT_FOUND", "message": str(exc)},
+        ) from exc
+
+    resource_tenant_id = exported.get("tenant_id")
+    if resource_tenant_id is not None:
+        assert_tenant_access(caller, resource_tenant_id, settings=settings)
+
+    try:
+        preview: PromotionPreview = synthesize_promotion(
+            domain=domain,
+            existing_files=exported["files"],
+            sample_dsl=payload.sample_dsl,
+            metric_name=payload.metric_name,
+            display_name=payload.display_name,
+            description=payload.description,
+            question=payload.question,
+            include_verified_query=payload.include_verified_query,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={"error_code": "PROMOTION_INVALID", "message": str(exc)},
+        ) from exc
+
+    draft: ModelDraftResult | None = None
+    if payload.save_as_draft:
+        draft = await model_publisher.save_draft(
+            domain,
+            preview.merged_files,
+            created_by=caller.user_id,
+            tenant_id=resource_tenant_id or caller.tenant_id,
+        )
+
+    return {
+        "preview": preview.model_dump(mode="json"),
+        "draft": draft.model_dump(mode="json") if draft is not None else None,
+    }
 
 
 @router.get("/models/{domain}/export")

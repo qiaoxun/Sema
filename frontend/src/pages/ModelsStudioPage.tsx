@@ -38,12 +38,19 @@ import {
 } from '../components/models/YamlCodeEditor';
 import {
   adminKeys,
+  diffModelVersions,
   exportModel,
+  getModelDrift,
+  publishModelDraft,
+  rollbackModel,
+  saveModelDraft,
   useDatasourcesQuery,
   useModelsQuery,
   useModelVersionsQuery,
   usePublishModelMutation,
   useValidateModelMutation,
+  type DriftReport,
+  type ModelVersionDiff,
 } from '../lib/adminApi';
 import {
   ApiError,
@@ -179,6 +186,81 @@ export function ModelsStudioPage() {
   const [yamlDrawerOpen, setYamlDrawerOpen] = useState<boolean>(false);
   const [scaffoldOpen, setScaffoldOpen] = useState<boolean>(false);
   const [versionsOpen, setVersionsOpen] = useState<boolean>(false);
+  const [versionActionMsg, setVersionActionMsg] = useState<string | null>(null);
+  const [versionActionError, setVersionActionError] = useState<string | null>(null);
+  const [diffResult, setDiffResult] = useState<ModelVersionDiff | null>(null);
+  const [driftReport, setDriftReport] = useState<DriftReport | null>(null);
+  const [driftLoading, setDriftLoading] = useState<boolean>(false);
+
+  async function handleSaveDraft() {
+    setPublishError(null);
+    setVersionActionMsg(null);
+    const targetDomain = selectedDomain || draftDomainInput.trim();
+    if (!targetDomain) return;
+    try {
+      const res = await saveModelDraft(targetDomain, { files });
+      setVersionActionMsg(`Saved draft v${res.version_num}`);
+      await versionsQuery.refetch();
+    } catch (err) {
+      setPublishError(err instanceof Error ? err.message : 'Failed to save draft');
+    }
+  }
+
+  async function handleRollback(targetVersionNum: number) {
+    if (!selectedDomain) return;
+    setVersionActionError(null);
+    setVersionActionMsg(null);
+    try {
+      const res = await rollbackModel(selectedDomain, targetVersionNum);
+      setPublishResult(res);
+      setVersionActionMsg(`Rolled back to v${res.version_num}`);
+      await versionsQuery.refetch();
+      await modelsQuery.refetch();
+    } catch (err) {
+      setVersionActionError(err instanceof Error ? err.message : 'Rollback failed');
+    }
+  }
+
+  async function handlePublishDraft(versionNum: number) {
+    if (!selectedDomain) return;
+    setVersionActionError(null);
+    setVersionActionMsg(null);
+    try {
+      const res = await publishModelDraft(selectedDomain, versionNum);
+      setPublishResult(res);
+      setVersionActionMsg(`Published draft v${versionNum} as v${res.version_num}`);
+      await versionsQuery.refetch();
+      await modelsQuery.refetch();
+    } catch (err) {
+      setVersionActionError(err instanceof Error ? err.message : 'Publish draft failed');
+    }
+  }
+
+  async function handleDiffWithActive(targetVersionNum: number) {
+    if (!selectedDomain) return;
+    const active = (versionsQuery.data ?? []).find((v) => v.status === 'published');
+    if (!active || active.version_num === targetVersionNum) return;
+    setVersionActionError(null);
+    try {
+      const diff = await diffModelVersions(selectedDomain, targetVersionNum, active.version_num);
+      setDiffResult(diff);
+    } catch (err) {
+      setVersionActionError(err instanceof Error ? err.message : 'Diff failed');
+    }
+  }
+
+  async function handleCheckDrift() {
+    if (!selectedDomain || isDraftMode) return;
+    setDriftLoading(true);
+    try {
+      const report = await getModelDrift(selectedDomain);
+      setDriftReport(report);
+    } catch (err) {
+      setPublishError(err instanceof Error ? err.message : 'Drift check failed');
+    } finally {
+      setDriftLoading(false);
+    }
+  }
   const [draftModalOpen, setDraftModalOpen] = useState<boolean>(false);
   const [draftDomainInput, setDraftDomainInput] = useState<string>('');
   const [draftDatasourceInput, setDraftDatasourceInput] = useState<string>('');
@@ -732,6 +814,24 @@ export function ModelsStudioPage() {
 
           <button
             type="button"
+            onClick={() => void handleSaveDraft()}
+            disabled={!selectedDomain}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] hover:border-[var(--sl-accent)] text-xs font-medium text-[var(--sl-ink)] transition-colors disabled:opacity-50"
+          >
+            <span>Save Draft</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleCheckDrift()}
+            disabled={isDraftMode || !selectedDomain || driftLoading}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] hover:border-[var(--sl-amber)] text-xs font-medium text-[var(--sl-ink)] transition-colors disabled:opacity-50"
+          >
+            <span>{driftLoading ? 'Checking…' : 'Check Drift'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handlePublish()}
             disabled={publishMutation.isPending}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--sl-accent)] hover:bg-[var(--sl-accent-hover)] text-white dark:text-[#0C1014] text-xs font-semibold transition-colors disabled:opacity-60"
@@ -816,6 +916,34 @@ export function ModelsStudioPage() {
       )}
 
       {/* Publish Result + Non-Fatal Embedding Warning Callout */}
+      {driftReport && (
+        <div
+          className={`rounded-lg border px-4 py-2.5 text-xs font-mono flex items-start justify-between gap-3 ${
+            driftReport.breaking_count > 0
+              ? 'border-[var(--sl-crimson)]/40 bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)]'
+              : driftReport.warning_count > 0
+                ? 'border-[var(--sl-amber)]/40 bg-[var(--sl-amber-soft)] text-[var(--sl-amber)]'
+                : 'border-[var(--sl-emerald)]/40 bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)]'
+          }`}
+        >
+          <div>
+            Schema Drift: {driftReport.breaking_count} breaking · {driftReport.warning_count} warnings · {driftReport.info_count} info
+            {driftReport.findings.slice(0, 3).map((f, idx) => (
+              <div key={idx} className="mt-0.5 text-[11px] opacity-90">
+                [{f.severity}] {f.entity}{f.column ? `.${f.column}` : ''}: {f.message}
+              </div>
+            ))}
+          </div>
+          <button type="button" onClick={() => setDriftReport(null)} className="shrink-0 opacity-75 hover:opacity-100">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {versionActionMsg && !versionsOpen && (
+        <div className="rounded-lg border border-[var(--sl-emerald)]/40 bg-[var(--sl-emerald-soft)] px-4 py-2 text-xs font-mono text-[var(--sl-emerald)]">
+          {versionActionMsg}
+        </div>
+      )}
       {publishResult && (
         <div className="space-y-2">
           <div
@@ -1379,6 +1507,16 @@ export function ModelsStudioPage() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {versionActionMsg && (
+                <div className="p-2.5 rounded border border-[var(--sl-emerald)]/40 bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)] text-xs font-mono">
+                  {versionActionMsg}
+                </div>
+              )}
+              {versionActionError && (
+                <div className="p-2.5 rounded border border-[var(--sl-crimson)]/40 bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)] text-xs font-mono">
+                  {versionActionError}
+                </div>
+              )}
               {versionsQuery.isLoading ? (
                 <div className="text-xs font-mono text-[var(--sl-ink-subtle)]">
                   {t('models.versionsLoading')}
@@ -1393,13 +1531,15 @@ export function ModelsStudioPage() {
                     key={ver.id}
                     className="rounded-lg border border-[var(--sl-border)] bg-[var(--sl-bg)] p-3 space-y-1.5 font-mono text-xs"
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-bold text-[var(--sl-ink)]">v{ver.version_num}</span>
                       <span
                         className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
                           ver.status === 'published'
                             ? 'border-[var(--sl-emerald)]/30 bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)]'
-                            : 'border-[var(--sl-border)] bg-[var(--sl-surface)] text-[var(--sl-ink-muted)]'
+                            : ver.status === 'draft'
+                              ? 'border-[var(--sl-amber)]/30 bg-[var(--sl-amber-soft)] text-[var(--sl-amber)]'
+                              : 'border-[var(--sl-border)] bg-[var(--sl-surface)] text-[var(--sl-ink-muted)]'
                         }`}
                       >
                         {ver.status}
@@ -1414,8 +1554,58 @@ export function ModelsStudioPage() {
                     <div className="text-[10px] text-[var(--sl-ink-subtle)] truncate">
                       {t('models.checksumLabel')}: {ver.checksum_sha256}
                     </div>
+                    {ver.status !== 'published' && (
+                      <div className="flex items-center gap-2 pt-1">
+                        {ver.status === 'draft' ? (
+                          <button
+                            type="button"
+                            onClick={() => void handlePublishDraft(ver.version_num)}
+                            className="px-2 py-1 rounded bg-[var(--sl-accent)] text-white dark:text-[#0C1014] text-[10px] font-semibold"
+                          >
+                            Publish Draft
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void handleRollback(ver.version_num)}
+                            className="px-2 py-1 rounded border border-[var(--sl-amber)]/40 bg-[var(--sl-amber-soft)] text-[var(--sl-amber)] text-[10px] font-semibold"
+                          >
+                            Rollback
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDiffWithActive(ver.version_num)}
+                          className="px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] text-[10px] font-medium"
+                        >
+                          Diff vs Active
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))
+              )}
+              {diffResult && (
+                <div className="rounded-lg border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] p-3 space-y-2 text-[11px] font-mono">
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>
+                      Diff v{diffResult.from_version} → v{diffResult.to_version}
+                    </span>
+                    <button type="button" onClick={() => setDiffResult(null)} className="text-[var(--sl-ink-subtle)]">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div>
+                    Entities +{diffResult.entities.added.length} / -{diffResult.entities.removed.length} / ~{diffResult.entities.modified.length}
+                    {' · '}
+                    Metrics +{diffResult.metrics.added.length} / -{diffResult.metrics.removed.length} / ~{diffResult.metrics.modified.length}
+                  </div>
+                  {Object.entries(diffResult.file_diffs).map(([filePath, patch]) => (
+                    <pre key={filePath} className="p-2 rounded border border-[var(--sl-border)] bg-[var(--sl-surface)] overflow-x-auto text-[10px]">
+                      {patch}
+                    </pre>
+                  ))}
+                </div>
               )}
             </div>
           </div>

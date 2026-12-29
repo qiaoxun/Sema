@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Database,
   FolderSearch,
@@ -9,14 +10,17 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useState } from 'react';
 import { DatasourceFormDialog } from '../components/datasources/DatasourceFormDialog';
 import { SchemaExplorerDrawer } from '../components/datasources/SchemaExplorerDrawer';
 import {
+  getDatasourceDrift,
   useDatasourcesQuery,
   useDeleteDatasourceMutation,
   useTestDatasourceMutation,
+  type DriftReport,
 } from '../lib/adminApi';
 import { ApiError, type ConnectionTestResponse, type DatasourcePublic } from '../lib/api';
 import { useI18n } from '../lib/i18n';
@@ -65,6 +69,27 @@ export function DataSourcesPage() {
   const [explorerDatasource, setExplorerDatasource] = useState<DatasourcePublic | null>(null);
   const [deletingDatasource, setDeletingDatasource] = useState<DatasourcePublic | null>(null);
   const [testStates, setTestStates] = useState<Record<string, RowTestState>>({});
+  const [driftDialog, setDriftDialog] = useState<{
+    datasource: DatasourcePublic;
+    report: DriftReport | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+
+  async function handleCheckDrift(ds: DatasourcePublic) {
+    setDriftDialog({ datasource: ds, report: null, loading: true, error: null });
+    try {
+      const report = await getDatasourceDrift(ds.id);
+      setDriftDialog({ datasource: ds, report, loading: false, error: null });
+    } catch (err) {
+      setDriftDialog({
+        datasource: ds,
+        report: null,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Drift check failed',
+      });
+    }
+  }
 
   function handleOpenCreate() {
     setEditingDatasource(null);
@@ -295,6 +320,15 @@ export function DataSourcesPage() {
 
                     <button
                       type="button"
+                      onClick={() => void handleCheckDrift(ds)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] hover:border-[var(--sl-amber)] text-xs font-medium text-[var(--sl-ink)] transition-colors"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 text-[var(--sl-amber)]" />
+                      <span>Drift</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => handleOpenEdit(ds)}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] hover:border-[var(--sl-ink-muted)] text-xs font-medium text-[var(--sl-ink)] transition-colors"
                     >
@@ -439,6 +473,77 @@ export function DataSourcesPage() {
                   ? t('datasources.deleting')
                   : t('common.confirm')}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Schema Drift Modal */}
+      {driftDialog && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDriftDialog(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-2xl max-h-[80vh] flex flex-col rounded-lg border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] flex items-center justify-between">
+              <div>
+                <div className="text-[11px] font-mono uppercase tracking-wider text-[var(--sl-amber)]">
+                  Schema Drift
+                </div>
+                <h3 className="text-base font-bold font-mono">{driftDialog.datasource.name}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDriftDialog(null)}
+                aria-label={t('common.close')}
+                className="p-1.5 rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] text-[var(--sl-ink-muted)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 text-xs font-mono">
+              {driftDialog.loading ? (
+                <div className="text-[var(--sl-ink-subtle)]">Checking snapshots against published models…</div>
+              ) : driftDialog.error ? (
+                <div className="p-3 rounded border border-[var(--sl-crimson)]/40 bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)]">
+                  {driftDialog.error}
+                </div>
+              ) : driftDialog.report ? (
+                <>
+                  <div className="flex flex-wrap gap-3">
+                    <span className="text-[var(--sl-crimson)]">Breaking: {driftDialog.report.breaking_count}</span>
+                    <span className="text-[var(--sl-amber)]">Warnings: {driftDialog.report.warning_count}</span>
+                    <span className="text-[var(--sl-ink-muted)]">Info: {driftDialog.report.info_count}</span>
+                  </div>
+                  {driftDialog.report.findings.length === 0 ? (
+                    <div className="text-[var(--sl-emerald)]">No schema drift detected.</div>
+                  ) : (
+                    driftDialog.report.findings.map((f, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded border border-[var(--sl-border)] bg-[var(--sl-bg)] p-2.5 space-y-1"
+                      >
+                        <div className="font-semibold">
+                          [{f.severity.toUpperCase()}] {f.domain}.{f.entity}
+                          {f.column ? `.${f.column}` : ''} ({f.kind})
+                        </div>
+                        <div className="text-[var(--sl-ink-muted)]">{f.message}</div>
+                        {f.impacted_assets.length > 0 && (
+                          <div className="text-[10px] text-[var(--sl-ink-subtle)]">
+                            Impacted: {f.impacted_assets.join(', ')}
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </>
+              ) : null}
             </div>
           </div>
         </div>

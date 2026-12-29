@@ -6,6 +6,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from sqlglot import exp
 
+from semantic_layer.auth.cls import evaluate_cls_access
 from semantic_layer.auth.context import CallerContext
 from semantic_layer.compiler.ast_guard import ASTGuard
 from semantic_layer.compiler.cte_builder import GrainSubPlan, _table_expr_for_node
@@ -227,6 +228,19 @@ class EnumLookupService:
                 ),
             )
         assert dim is not None
+        action, _ = evaluate_cls_access(
+            caller,
+            sensitivity=dim.sensitivity,
+            cls_policy=dim.cls_policy,
+        )
+        if action != "allow_raw":
+            raise_validation_error(
+                "FIELD_ACCESS_DENIED",
+                f"Dimension value lookup for '{request.dimension}' is disabled by column-level security.",
+                http_status=403,
+                retryable_by_agent=False,
+                suggested_fix="Choose a non-sensitive dimension for value lookup.",
+            )
         return domain_ir, entity_key, entity_ir, dim
 
     async def _tier1_matches(

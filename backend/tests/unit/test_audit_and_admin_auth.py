@@ -145,6 +145,7 @@ class _FakeAuditRow:
     is_truncated: bool | None
     created_at: datetime
     request_fingerprint: str | None = None
+    lineage_json: dict[str, Any] | None = None
 
 
 @dataclass
@@ -177,6 +178,7 @@ class _FakeCursor:
                 request_dsl_json,
                 request_fingerprint,
                 compiled_sql,
+                lineage_json,
                 status,
                 error_code,
                 compile_ms,
@@ -200,6 +202,11 @@ class _FakeCursor:
                     ),
                     request_fingerprint=request_fingerprint,
                     compiled_sql=compiled_sql,
+                    lineage_json=(
+                        json.loads(lineage_json)
+                        if isinstance(lineage_json, str)
+                        else lineage_json
+                    ),
                     status=status,
                     error_code=error_code,
                     db_error_code=None,
@@ -236,6 +243,7 @@ class _FakeCursor:
                     r.request_dsl,
                     r.request_fingerprint,
                     r.compiled_sql,
+                    r.lineage_json,
                     r.status,
                     r.error_code,
                     r.db_error_code,
@@ -555,7 +563,9 @@ async def test_execute_semantic_query_omits_audit_compiled_sql_on_success_and_po
     assert resp.lineage_summary.compiled_sql is None
     assert len(ok_sink.events) == 1
     assert ok_sink.events[0].status == "success"
-    assert ok_sink.events[0].compiled_sql is None
+    # Parameterized SQL is persisted for lineage while tool responses remain redacted.
+    assert ok_sink.events[0].compiled_sql is not None
+    assert "%s" in ok_sink.events[0].compiled_sql
     assert ok_sink.events[0].datasource == "prod_pg"
 
     # A post-compile execution failure must not cause SQL to enter the audit event.

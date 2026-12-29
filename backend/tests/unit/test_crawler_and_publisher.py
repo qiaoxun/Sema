@@ -817,8 +817,11 @@ async def test_model_publisher_degrades_gracefully_when_embeddings_fail_or_uncon
     res_partial = await pub_partial.publish("sales", files, created_by="carol")
     assert res_partial.version_num == 3
     assert len(res_partial.warnings) == 1
-    assert meta_db.semantic_assets[0]["embedding"] == "[0.1,0.2]"
-    assert all(asset["embedding"] is None for asset in meta_db.semantic_assets[1:])
+    v3_assets = [
+        asset for asset in meta_db.semantic_assets if str(asset["version_id"]) == res_partial.version_id
+    ]
+    assert v3_assets[0]["embedding"] == "[0.1,0.2]"
+    assert all(asset["embedding"] is None for asset in v3_assets[1:])
 
     # Cross-tenant re-publish is blocked by ModelPublisher.publish
     from semantic_layer.domain.yaml_schema import DomainBundle

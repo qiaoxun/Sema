@@ -7,15 +7,24 @@ import {
   ChevronRight,
   Clock,
   Filter,
+  GitBranch,
   Lock,
   RefreshCw,
   RotateCcw,
   ScrollText,
+  Sparkles,
   Terminal,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { useAuditLogsQuery, type AuditQueryParams } from '../lib/adminApi';
+import {
+  listExploratoryCandidates,
+  promoteExploratoryCandidate,
+  useAuditLogsQuery,
+  type AuditQueryParams,
+  type ExploratoryCandidate,
+} from '../lib/adminApi';
+import { explainQueryLineage, type ExplainQueryLineageResponse } from '../lib/agentApi';
 import { ApiError, type AuditLogEntry } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useI18n } from '../lib/i18n';
@@ -95,6 +104,60 @@ export function AuditLogsPage() {
   const [applied, setApplied] = useState<FilterDraft>(EMPTY_DRAFT);
   const [offset, setOffset] = useState(0);
   const [selectedEntry, setSelectedEntry] = useState<AuditLogEntry | null>(null);
+  const [lineageData, setLineageData] = useState<ExplainQueryLineageResponse | null>(null);
+  const [lineageLoading, setLineageLoading] = useState(false);
+  const [lineageError, setLineageError] = useState<string | null>(null);
+  const [candidatesOpen, setCandidatesOpen] = useState(false);
+  const [candidates, setCandidates] = useState<ExploratoryCandidate[]>([]);
+  const [candidatesLoading, setCandidatesLoading] = useState(false);
+  const [candidatesError, setCandidatesError] = useState<string | null>(null);
+  const [promotionMsg, setPromotionMsg] = useState<string | null>(null);
+
+  async function handleOpenCandidates() {
+    setCandidatesOpen(true);
+    setCandidatesLoading(true);
+    setCandidatesError(null);
+    setPromotionMsg(null);
+    try {
+      const res = await listExploratoryCandidates({ min_count: 1, limit: 30 });
+      setCandidates(res.items);
+    } catch (err) {
+      setCandidatesError(err instanceof Error ? err.message : 'Failed to load candidates');
+    } finally {
+      setCandidatesLoading(false);
+    }
+  }
+
+  async function handlePromoteCandidate(cand: ExploratoryCandidate) {
+    if (!cand.domain_name || !cand.sample_dsl) return;
+    setPromotionMsg(null);
+    setCandidatesError(null);
+    try {
+      const res = await promoteExploratoryCandidate(cand.domain_name, {
+        sample_dsl: cand.sample_dsl,
+        save_as_draft: true,
+        include_verified_query: true,
+      });
+      setPromotionMsg(
+        `Saved draft ${res.draft ? `v${res.draft.version_num} ` : ''}for ${cand.domain_name}.${res.preview.metric_name}`,
+      );
+    } catch (err) {
+      setCandidatesError(err instanceof Error ? err.message : 'Failed to promote candidate');
+    }
+  }
+
+  async function handleLoadLineage(queryId: string) {
+    setLineageLoading(true);
+    setLineageError(null);
+    try {
+      const res = await explainQueryLineage(queryId);
+      setLineageData(res);
+    } catch (err) {
+      setLineageError(err instanceof Error ? err.message : 'Failed to fetch lineage');
+    } finally {
+      setLineageLoading(false);
+    }
+  }
 
   const queryParams = useMemo<AuditQueryParams>(() => {
     const params: AuditQueryParams = {
@@ -174,19 +237,29 @@ export function AuditLogsPage() {
             {t('audit.subtitle')}
           </p>
         </div>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => void handleOpenCandidates()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--sl-accent)]/40 bg-[var(--sl-accent-soft)] hover:bg-[var(--sl-accent)] hover:text-white dark:hover:text-[#0C1014] text-xs font-semibold text-[var(--sl-accent)] transition-colors"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Exploratory Candidates</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => void auditQuery.refetch()}
-          className="self-start inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] hover:border-[var(--sl-accent)] text-xs font-medium text-[var(--sl-ink)] transition-colors"
-        >
-          <RefreshCw
-            className={`w-3.5 h-3.5 text-[var(--sl-accent)] ${
-              auditQuery.isFetching ? 'animate-spin' : ''
-            }`}
-          />
-          <span>{t('common.refresh')}</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => void auditQuery.refetch()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] hover:border-[var(--sl-accent)] text-xs font-medium text-[var(--sl-ink)] transition-colors"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 text-[var(--sl-accent)] ${
+                auditQuery.isFetching ? 'animate-spin' : ''
+              }`}
+            />
+            <span>{t('common.refresh')}</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter Bar */}
@@ -660,6 +733,115 @@ export function AuditLogsPage() {
                   </div>
                 )}
               </div>
+
+              {/* Lineage Trace */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--sl-ink-subtle)]">
+                    <GitBranch className="w-3.5 h-3.5 text-[var(--sl-accent)]" />
+                    <span>Query Lineage</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadLineage(selectedEntry.query_id)}
+                    disabled={lineageLoading}
+                    className="px-2 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] hover:border-[var(--sl-accent)] text-[11px] font-mono transition-colors disabled:opacity-50"
+                  >
+                    {lineageLoading ? 'Loading…' : 'Inspect Lineage'}
+                  </button>
+                </div>
+                {lineageError && (
+                  <div className="p-2.5 rounded border border-[var(--sl-crimson)]/40 bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)] text-xs font-mono">
+                    {lineageError}
+                  </div>
+                )}
+                {lineageData && lineageData.query_id === selectedEntry.query_id && (
+                  <pre className="p-3 rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] text-xs font-mono text-[var(--sl-ink)] overflow-x-auto">
+                    {JSON.stringify(lineageData.lineage, null, 2)}
+                  </pre>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Exploratory Candidates Drawer */}
+      {candidatesOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCandidatesOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-2xl h-full bg-[var(--sl-surface)] border-l border-[var(--sl-border-strong)] shadow-2xl flex flex-col"
+          >
+            <div className="px-5 py-4 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)] flex items-center justify-between">
+              <div>
+                <div className="text-[11px] font-mono uppercase tracking-wider text-[var(--sl-accent)]">
+                  Governance Flywheel
+                </div>
+                <h3 className="text-base font-bold">Repeated Exploratory Queries</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCandidatesOpen(false)}
+                aria-label={t('common.close')}
+                className="p-1.5 rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] text-[var(--sl-ink-muted)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              {promotionMsg && (
+                <div className="p-2.5 rounded border border-[var(--sl-emerald)]/40 bg-[var(--sl-emerald-soft)] text-[var(--sl-emerald)] text-xs font-mono">
+                  {promotionMsg}
+                </div>
+              )}
+              {candidatesError && (
+                <div className="p-2.5 rounded border border-[var(--sl-crimson)]/40 bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)] text-xs font-mono">
+                  {candidatesError}
+                </div>
+              )}
+              {candidatesLoading ? (
+                <div className="text-xs font-mono text-[var(--sl-ink-subtle)]">Loading candidates…</div>
+              ) : candidates.length === 0 ? (
+                <div className="text-xs text-[var(--sl-ink-muted)]">
+                  No repeated exploratory queries found yet.
+                </div>
+              ) : (
+                candidates.map((cand) => (
+                  <div
+                    key={`${cand.domain_name}-${cand.request_fingerprint}`}
+                    className="rounded-lg border border-[var(--sl-border)] bg-[var(--sl-bg)] p-3 space-y-2 text-xs font-mono"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-[var(--sl-ink)]">
+                        {cand.domain_name ?? 'unknown'} · {cand.occurrence_count} runs ({cand.distinct_users} users)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handlePromoteCandidate(cand)}
+                        disabled={!cand.domain_name || !cand.sample_dsl}
+                        className="px-2.5 py-1 rounded bg-[var(--sl-accent)] text-white dark:text-[#0C1014] text-[11px] font-semibold disabled:opacity-50"
+                      >
+                        Promote to Draft
+                      </button>
+                    </div>
+                    <div className="text-[10px] text-[var(--sl-ink-subtle)] truncate">
+                      fingerprint: {cand.request_fingerprint}
+                    </div>
+                    {cand.sample_dsl && (
+                      <pre className="p-2 rounded border border-[var(--sl-border)] bg-[var(--sl-surface)] text-[11px] overflow-x-auto">
+                        {JSON.stringify(cand.sample_dsl, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import uuid
@@ -105,6 +106,105 @@ class ModelVersionSummary(BaseModel):
     created_by: str
     published_at: datetime | None = None
     created_at: datetime | None = None
+
+
+class ModelVersionDetail(ModelVersionSummary):
+    """Full version payload including lossless YAML files and compiled IR."""
+
+    domain: str
+    tenant_id: str | None = None
+    files: dict[str, str] = Field(default_factory=dict)
+    compiled_ir: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelDraftResult(BaseModel):
+    """Summary returned after saving a draft model version."""
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: str
+    version_id: str
+    version_num: int
+    status: str = "draft"
+    checksum_sha256: str
+    validation: dict[str, Any]
+
+
+class SemanticSectionDiff(BaseModel):
+    """Added/removed/modified names within one semantic asset section."""
+
+    model_config = ConfigDict(frozen=True)
+
+    added: list[str] = Field(default_factory=list)
+    removed: list[str] = Field(default_factory=list)
+    modified: list[str] = Field(default_factory=list)
+
+
+class ModelVersionDiff(BaseModel):
+    """Unified YAML file diffs and structured semantic diffs between two versions."""
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: str
+    from_version: int
+    to_version: int
+    file_diffs: dict[str, str] = Field(default_factory=dict)
+    entities: SemanticSectionDiff = Field(default_factory=SemanticSectionDiff)
+    metrics: SemanticSectionDiff = Field(default_factory=SemanticSectionDiff)
+    relationships: SemanticSectionDiff = Field(default_factory=SemanticSectionDiff)
+    glossary: SemanticSectionDiff = Field(default_factory=SemanticSectionDiff)
+    verified_queries: SemanticSectionDiff = Field(default_factory=SemanticSectionDiff)
+
+
+class VersionNotFoundError(PublishError, LookupError):
+    """Raised when a requested model version number does not exist."""
+
+
+def _diff_mapping_section(
+    old_map: Mapping[str, Any], new_map: Mapping[str, Any]
+) -> SemanticSectionDiff:
+    old_keys = set(old_map.keys())
+    new_keys = set(new_map.keys())
+    added = sorted(new_keys - old_keys)
+    removed = sorted(old_keys - new_keys)
+    modified = sorted(
+        key
+        for key in (old_keys & new_keys)
+        if json.dumps(old_map[key], sort_keys=True, default=str)
+        != json.dumps(new_map[key], sort_keys=True, default=str)
+    )
+    return SemanticSectionDiff(added=added, removed=removed, modified=modified)
+
+
+def _extract_bundle_list_map(
+    files: Mapping[str, str], section: str, key_field: str
+) -> dict[str, Any]:
+    try:
+        loaded = _load_yaml_files(files)
+    except YAMLSyntaxValidationError:
+        return {}
+    entries = getattr(loaded.bundle, section, ()) or ()
+    result: dict[str, Any] = {}
+    for entry in entries:
+        data = entry.model_dump(mode="json") if hasattr(entry, "model_dump") else dict(entry)
+        k = data.get(key_field)
+        if k is not None:
+            result[str(k)] = data
+    return result
+
+
+def _extract_relationship_map(compiled_ir: Mapping[str, Any]) -> dict[str, Any]:
+    edges = compiled_ir.get("edges") or []
+    result: dict[str, Any] = {}
+    if isinstance(edges, list):
+        for edge in edges:
+            if not isinstance(edge, Mapping):
+                continue
+            if edge.get("is_reverse"):
+                continue
+            key = f"{edge.get('source_entity', '')}.{edge.get('name', '')}->{edge.get('target_entity', '')}"
+            result[key] = edge
+    return result
 
 
 def _domain_visible_to_tenant(
@@ -507,11 +607,6 @@ class ModelPublisher:
                 ),
             )
 
-            await cur.execute(
-                "DELETE FROM semantic_assets WHERE domain_id = %s",
-                (domain_id,),
-            )
-
             for card, vec in zip(cards, embeddings, strict=True):
                 vec_literal = _format_pgvector_literal(vec) if vec is not None else None
                 await cur.execute(
@@ -677,14 +772,398 @@ class ModelPublisher:
             for row in rows
         ]
 
+    async def get_version(self, domain: str, version_num: int) -> ModelVersionDetail:
+        """Fetch full YAML bundle and compiled IR for a specific domain version."""
+        async with self._db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT
+                    mv.id, mv.version_num, mv.status, mv.checksum_sha256,
+                    mv.created_by, mv.published_at, mv.created_at,
+                    mv.yaml_bundle, mv.compiled_ir, d.tenant_id
+                FROM domains d
+                JOIN model_versions mv ON mv.domain_id = d.id
+                WHERE d.name = %s AND mv.version_num = %s
+                """,
+                (domain, version_num),
+            )
+            row = await cur.fetchone()
+
+        if row is None:
+            raise VersionNotFoundError(
+                f"Version {version_num} for domain '{domain}' was not found."
+            )
+
+        raw_files = row[7]
+        raw_ir = row[8]
+        files = json.loads(raw_files) if isinstance(raw_files, str) else dict(raw_files or {})
+        compiled_ir = json.loads(raw_ir) if isinstance(raw_ir, str) else dict(raw_ir or {})
+        return ModelVersionDetail(
+            id=row[0] if isinstance(row[0], UUID) else UUID(str(row[0])),
+            domain=domain,
+            tenant_id=row[9],
+            version_num=int(row[1]),
+            status=str(row[2]),
+            checksum_sha256=str(row[3]),
+            created_by=str(row[4]),
+            published_at=row[5],
+            created_at=row[6],
+            files=files,
+            compiled_ir=compiled_ir,
+        )
+
+    async def save_draft(
+        self,
+        domain: str,
+        files: Mapping[str, str],
+        *,
+        created_by: str,
+        tenant_id: str | None = None,
+        datasource_id: UUID | str | None = None,
+    ) -> ModelDraftResult:
+        """Persist a draft model version without affecting the active published IR."""
+        loaded, validation = self._parse_and_validate(files)
+        resolved_tenant = (
+            tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else "default"
+        )
+        compiled_ir_dict: dict[str, Any] = {}
+        display_name: str | None = None
+        bundle_datasource: str | None = None
+        if loaded is not None and validation.valid and loaded.bundle.domain == domain:
+            domain_ir = build_domain_ir(loaded.bundle, tenant_id=resolved_tenant)
+            compiled_ir_dict = domain_ir.to_dict()
+            display_name = loaded.bundle.display_name
+            bundle_datasource = loaded.bundle.datasource
+        elif loaded is not None:
+            display_name = loaded.bundle.display_name
+            bundle_datasource = loaded.bundle.datasource
+
+        checksum_sha256 = _compute_bundle_checksum(files)
+        yaml_bundle_json = json.dumps(dict(files), ensure_ascii=False)
+        compiled_ir_json = json.dumps(compiled_ir_dict, ensure_ascii=False)
+        version_id = uuid.uuid4()
+        candidate_domain_id = uuid.uuid4()
+        explicit_ds_id = (
+            datasource_id
+            if isinstance(datasource_id, UUID)
+            else (UUID(str(datasource_id)) if datasource_id is not None else None)
+        )
+
+        async with (
+            self._db.pool.connection() as conn,
+            conn.transaction(),
+            conn.cursor() as cur,
+        ):
+            await cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (domain,))
+            await cur.execute(
+                "SELECT id, tenant_id, datasource_id FROM domains WHERE name = %s FOR UPDATE",
+                (domain,),
+            )
+            existing_dom = await cur.fetchone()
+            if existing_dom is not None:
+                existing_tenant = str(existing_dom[1]) if existing_dom[1] else "default"
+                if existing_tenant != resolved_tenant:
+                    raise DomainTenantForbiddenError(
+                        f"Domain '{domain}' belongs to another tenant."
+                    )
+                domain_id = (
+                    existing_dom[0]
+                    if isinstance(existing_dom[0], UUID)
+                    else UUID(str(existing_dom[0]))
+                )
+            else:
+                if explicit_ds_id is not None:
+                    ds_id = explicit_ds_id
+                elif bundle_datasource:
+                    await cur.execute(
+                        "SELECT id FROM datasources WHERE name = %s",
+                        (bundle_datasource,),
+                    )
+                    ds_row = await cur.fetchone()
+                    if ds_row is None:
+                        raise PublishDatasourceNotFoundError(
+                            f"Datasource '{bundle_datasource}' not found"
+                        )
+                    ds_id = ds_row[0] if isinstance(ds_row[0], UUID) else UUID(str(ds_row[0]))
+                else:
+                    raise PublishDatasourceNotFoundError(
+                        "Datasource is required to create a new draft domain."
+                    )
+                await cur.execute(
+                    """
+                    INSERT INTO domains (id, name, tenant_id, display_name, datasource_id)
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (candidate_domain_id, domain, resolved_tenant, display_name, ds_id),
+                )
+                dom_row = await cur.fetchone()
+                assert dom_row is not None
+                domain_id = dom_row[0] if isinstance(dom_row[0], UUID) else UUID(str(dom_row[0]))
+
+            await cur.execute(
+                """
+                SELECT COALESCE(MAX(version_num), 0) + 1
+                FROM model_versions
+                WHERE domain_id = %s
+                """,
+                (domain_id,),
+            )
+            ver_row = await cur.fetchone()
+            version_num = int(ver_row[0]) if ver_row is not None else 1
+
+            await cur.execute(
+                """
+                INSERT INTO model_versions (
+                    id, domain_id, version_num, status, yaml_bundle, compiled_ir,
+                    checksum_sha256, created_by, published_at
+                )
+                VALUES (%s, %s, %s, 'draft', %s::jsonb, %s::jsonb, %s, %s, NULL)
+                """,
+                (
+                    version_id,
+                    domain_id,
+                    version_num,
+                    yaml_bundle_json,
+                    compiled_ir_json,
+                    checksum_sha256,
+                    created_by,
+                ),
+            )
+
+        return ModelDraftResult(
+            domain=domain,
+            version_id=str(version_id),
+            version_num=version_num,
+            checksum_sha256=checksum_sha256,
+            validation=validation.to_dict(),
+        )
+
+    async def publish_draft(
+        self,
+        domain: str,
+        version_num: int,
+        *,
+        created_by: str,
+        tenant_id: str | None = None,
+    ) -> PublishResult:
+        """Validate and publish a stored draft version."""
+        detail = await self.get_version(domain, version_num)
+        if detail.status != "draft":
+            raise PublishError(
+                f"Version {version_num} of domain '{domain}' is '{detail.status}', not 'draft'."
+            )
+        result = await self.publish(
+            domain,
+            detail.files,
+            created_by=created_by,
+            tenant_id=tenant_id or detail.tenant_id,
+        )
+        async with (
+            self._db.pool.connection() as conn,
+            conn.transaction(),
+            conn.cursor() as cur,
+        ):
+            await cur.execute(
+                "UPDATE model_versions SET status = 'archived' WHERE id = %s AND status = 'draft'",
+                (detail.id,),
+            )
+        return result
+
+    async def diff_versions(
+        self,
+        domain: str,
+        from_version: int,
+        to_version: int,
+    ) -> ModelVersionDiff:
+        """Compute unified YAML file diffs and structured semantic diffs."""
+        left = await self.get_version(domain, from_version)
+        right = await self.get_version(domain, to_version)
+
+        all_paths = sorted(set(left.files.keys()) | set(right.files.keys()))
+        file_diffs: dict[str, str] = {}
+        for path in all_paths:
+            old_text = left.files.get(path, "")
+            new_text = right.files.get(path, "")
+            if old_text == new_text:
+                continue
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_text.splitlines(keepends=True),
+                    new_text.splitlines(keepends=True),
+                    fromfile=f"v{from_version}/{path}",
+                    tofile=f"v{to_version}/{path}",
+                )
+            )
+            file_diffs[path] = "".join(diff_lines)
+
+        left_entities = dict(left.compiled_ir.get("entities") or {})
+        right_entities = dict(right.compiled_ir.get("entities") or {})
+        left_metrics = dict(left.compiled_ir.get("metrics") or {})
+        right_metrics = dict(right.compiled_ir.get("metrics") or {})
+
+        return ModelVersionDiff(
+            domain=domain,
+            from_version=from_version,
+            to_version=to_version,
+            file_diffs=file_diffs,
+            entities=_diff_mapping_section(left_entities, right_entities),
+            metrics=_diff_mapping_section(left_metrics, right_metrics),
+            relationships=_diff_mapping_section(
+                _extract_relationship_map(left.compiled_ir),
+                _extract_relationship_map(right.compiled_ir),
+            ),
+            glossary=_diff_mapping_section(
+                _extract_bundle_list_map(left.files, "glossary", "term"),
+                _extract_bundle_list_map(right.files, "glossary", "term"),
+            ),
+            verified_queries=_diff_mapping_section(
+                _extract_bundle_list_map(left.files, "verified_queries", "question"),
+                _extract_bundle_list_map(right.files, "verified_queries", "question"),
+            ),
+        )
+
+    async def rollback(
+        self,
+        domain: str,
+        target_version_num: int,
+        *,
+        acted_by: str,
+        tenant_id: str | None = None,
+    ) -> PublishResult:
+        """Atomically promote a prior version to active published state (re-indexing only if needed)."""
+        resolved_tenant = (
+            tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else "default"
+        )
+        detail = await self.get_version(domain, target_version_num)
+        if detail.status == "draft":
+            raise PublishError(
+                f"Cannot roll back to draft version {target_version_num}; publish the draft instead."
+            )
+        if detail.tenant_id and detail.tenant_id != resolved_tenant:
+            raise DomainTenantForbiddenError(f"Domain '{domain}' belongs to another tenant.")
+
+        warnings: list[str] = []
+        precomputed_cards: list[SemanticAssetCard] | None = None
+        precomputed_embeddings: list[list[float] | None] | None = None
+
+        async with self._db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT COUNT(*) FROM semantic_assets WHERE version_id = %s",
+                (detail.id,),
+            )
+            cnt_row = await cur.fetchone()
+            asset_count = int(cnt_row[0]) if cnt_row is not None else 0
+
+        if asset_count == 0:
+            loaded, validation = self._parse_and_validate(detail.files)
+            if loaded is None or not validation.valid:
+                raise PublishValidationError(validation)
+            domain_ir = build_domain_ir(loaded.bundle, tenant_id=detail.tenant_id or resolved_tenant)
+            precomputed_cards = _enrich_cards_with_enum_values(
+                build_asset_cards(loaded.bundle, domain_ir), loaded.bundle
+            )
+            precomputed_embeddings, warnings = await self._compute_card_embeddings(
+                precomputed_cards
+            )
+
+        async with (
+            self._db.pool.connection() as conn,
+            conn.transaction(),
+            conn.cursor() as cur,
+        ):
+            await cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (domain,))
+            await cur.execute(
+                "SELECT id, tenant_id FROM domains WHERE name = %s FOR UPDATE",
+                (domain,),
+            )
+            dom_row = await cur.fetchone()
+            if dom_row is None:
+                raise DomainNotFoundError(f"Domain '{domain}' was not found.")
+            existing_tenant = str(dom_row[1]) if dom_row[1] else "default"
+            if existing_tenant != resolved_tenant:
+                raise DomainTenantForbiddenError(f"Domain '{domain}' belongs to another tenant.")
+            domain_id = dom_row[0] if isinstance(dom_row[0], UUID) else UUID(str(dom_row[0]))
+
+            if precomputed_cards is not None and precomputed_embeddings is not None:
+                for card, vec in zip(precomputed_cards, precomputed_embeddings, strict=True):
+                    vec_literal = _format_pgvector_literal(vec) if vec is not None else None
+                    await cur.execute(
+                        """
+                        INSERT INTO semantic_assets (
+                            id, domain_id, version_id, asset_type, asset_name,
+                            metadata_json, search_text, tsv, embedding
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s::jsonb, %s, to_tsvector('simple', %s), %s::vector
+                        )
+                        """,
+                        (
+                            uuid.uuid4(),
+                            domain_id,
+                            detail.id,
+                            card.asset_type,
+                            card.asset_name,
+                            json.dumps(card.metadata_json, ensure_ascii=False),
+                            card.search_text,
+                            card.tokenized_text,
+                            vec_literal,
+                        ),
+                    )
+                asset_count = len(precomputed_cards)
+
+            await cur.execute(
+                """
+                UPDATE model_versions
+                SET status = 'archived'
+                WHERE domain_id = %s AND status = 'published' AND id <> %s
+                """,
+                (domain_id, detail.id),
+            )
+            await cur.execute(
+                """
+                UPDATE model_versions
+                SET status = 'published', published_at = now()
+                WHERE id = %s
+                """,
+                (detail.id,),
+            )
+            await cur.execute(
+                """
+                UPDATE domains
+                SET published_version_id = %s, updated_at = now()
+                WHERE id = %s
+                """,
+                (detail.id, domain_id),
+            )
+            await cur.execute(
+                "SELECT pg_notify(%s, %s)",
+                (self._ir_cache_channel, domain),
+            )
+
+        return PublishResult(
+            domain=domain,
+            version_id=str(detail.id),
+            version_num=detail.version_num,
+            checksum_sha256=detail.checksum_sha256,
+            assets_indexed=asset_count,
+            warnings=[*warnings, f"Rolled back by {acted_by} to version {detail.version_num}."],
+        )
+
 
 __all__ = [
     "DomainNotFoundError",
     "DomainSummary",
+    "ModelDraftResult",
     "ModelPublisher",
+    "ModelVersionDetail",
+    "ModelVersionDiff",
     "ModelVersionSummary",
     "PublishDatasourceNotFoundError",
     "PublishError",
     "PublishResult",
     "PublishValidationError",
+    "SemanticSectionDiff",
+    "VersionNotFoundError",
 ]

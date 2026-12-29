@@ -106,6 +106,9 @@ class DimensionDetailModel(BaseModel):
     description: str | None = None
     granularity: list[str] = Field(default_factory=list)
     allow_live_lookup: bool = False
+    sensitivity: str | None = None
+    masked: bool = False
+    mask_strategy: str | None = None
     enum_preview: list[EnumPreviewItem] = Field(default_factory=list)
     enum_truncated: bool = False
 

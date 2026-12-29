@@ -184,6 +184,16 @@ class MeasureDef(_StrictYAMLModel):
     non_additive: bool = False
 
 
+class CLSPolicyDef(_StrictYAMLModel):
+    """Column-level security and deterministic masking rules for a dimension."""
+
+    mask_strategy: Literal["phone", "email", "id_card", "last4", "hash", "redact"] | None = None
+    allowed_roles: list[str] = Field(default_factory=list)
+    deny_roles: list[str] = Field(default_factory=list)
+    allow_filter: bool = False
+    allow_group_by: bool = False
+
+
 class DimensionDef(_StrictYAMLModel):
     """Grouping/filtering dimension attribute on an entity."""
 
@@ -195,6 +205,7 @@ class DimensionDef(_StrictYAMLModel):
     allow_live_lookup: bool = False
     enum_mapping: dict[str, list[str]] = Field(default_factory=dict)
     sensitivity: str | None = None
+    cls_policy: CLSPolicyDef | None = None
 
 
 class RelationshipDef(_StrictYAMLModel):

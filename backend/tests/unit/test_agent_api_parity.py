@@ -798,9 +798,39 @@ async def test_rest_and_mcp_timeout_and_error_sql_redaction() -> None:
 async def test_lifespan_wires_live_agent_service_into_rest_and_mcp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    class _EmptyCursor:
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def execute(self, *_: object, **__: object) -> None:
+            return None
+
+        async def fetchone(self) -> None:
+            return None
+
+        async def fetchall(self) -> list[Any]:
+            return []
+
+    class _EmptyConn:
+        def cursor(self) -> _EmptyCursor:
+            return _EmptyCursor()
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+    class _EmptyPool:
+        def connection(self) -> _EmptyConn:
+            return _EmptyConn()
+
     class StubDB:
         def __init__(self, **_: object) -> None:
-            pass
+            self.pool = _EmptyPool()
 
         async def open(self) -> None:
             pass
@@ -847,11 +877,11 @@ async def test_lifespan_wires_live_agent_service_into_rest_and_mcp(
             headers=headers,
         )
 
-    assert rest_resp.status_code == 501
-    assert rest_resp.json()["error_code"] == "FEATURE_NOT_AVAILABLE"
+    assert rest_resp.status_code == 404
+    assert rest_resp.json()["error_code"] == "QUERY_NOT_FOUND"
     is_error, mcp_err = _extract_mcp_result_payload(_parse_mcp_rpc_response(mcp_resp))
     assert is_error is True
-    assert mcp_err["error_code"] == "FEATURE_NOT_AVAILABLE"
+    assert mcp_err["error_code"] == "QUERY_NOT_FOUND"
 
 
 @pytest.mark.asyncio

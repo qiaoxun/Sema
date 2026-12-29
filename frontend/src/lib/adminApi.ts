@@ -699,3 +699,189 @@ export function useRevokeMcpTokenMutation(
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// Drafts, Version Diff, Rollback, Schema Drift & Exploratory Promotion
+// ---------------------------------------------------------------------------
+
+export interface ModelVersionDetail extends ModelVersionSummary {
+  domain: string;
+  tenant_id: string | null;
+  files: Record<string, string>;
+  compiled_ir: Record<string, unknown>;
+}
+
+export interface ModelDraftResult {
+  domain: string;
+  version_id: string;
+  version_num: number;
+  status: string;
+  checksum_sha256: string;
+  validation: ValidationResult;
+}
+
+export interface SemanticSectionDiff {
+  added: string[];
+  removed: string[];
+  modified: string[];
+}
+
+export interface ModelVersionDiff {
+  domain: string;
+  from_version: number;
+  to_version: number;
+  file_diffs: Record<string, string>;
+  entities: SemanticSectionDiff;
+  metrics: SemanticSectionDiff;
+  relationships: SemanticSectionDiff;
+  glossary: SemanticSectionDiff;
+  verified_queries: SemanticSectionDiff;
+}
+
+export interface DriftFinding {
+  severity: 'breaking' | 'warning' | 'info';
+  kind: string;
+  domain: string;
+  entity: string;
+  table: string;
+  column: string | null;
+  message: string;
+  expected: string | null;
+  actual: string | null;
+  impacted_assets: string[];
+}
+
+export interface DriftReport {
+  domains: string[];
+  breaking_count: number;
+  warning_count: number;
+  info_count: number;
+  findings: DriftFinding[];
+}
+
+export interface ExploratoryCandidate {
+  tenant_id: string;
+  domain_name: string | null;
+  datasource_name: string | null;
+  request_fingerprint: string;
+  occurrence_count: number;
+  distinct_users: number;
+  avg_exec_ms: number | null;
+  max_exec_ms: number | null;
+  last_seen_at: string;
+  sample_dsl: Record<string, unknown> | null;
+  latest_query_id: string;
+}
+
+export interface ExploratoryCandidateListResponse {
+  items: ExploratoryCandidate[];
+  total: number;
+}
+
+export interface PromotionResponse {
+  preview: {
+    domain: string;
+    metric_name: string;
+    metric_definition: Record<string, unknown>;
+    verified_query_definition: Record<string, unknown> | null;
+    snippet_yaml: string;
+    validation: ValidationResult;
+  };
+  draft: ModelDraftResult | null;
+}
+
+export function getModelVersion(domain: string, versionNum: number): Promise<ModelVersionDetail> {
+  return apiFetch<ModelVersionDetail>(
+    `/api/v1/admin/models/${encodeURIComponent(domain)}/versions/${versionNum}`,
+  );
+}
+
+export function saveModelDraft(
+  domain: string,
+  payload: ModelPublishInput,
+): Promise<ModelDraftResult> {
+  return apiFetch<ModelDraftResult>(`/api/v1/admin/models/${encodeURIComponent(domain)}/draft`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function publishModelDraft(domain: string, versionNum: number): Promise<PublishResult> {
+  return apiFetch<PublishResult>(
+    `/api/v1/admin/models/${encodeURIComponent(domain)}/draft/publish`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ version_num: versionNum }),
+    },
+  );
+}
+
+export function diffModelVersions(
+  domain: string,
+  fromVersion: number,
+  toVersion: number,
+): Promise<ModelVersionDiff> {
+  return apiFetch<ModelVersionDiff>(
+    `/api/v1/admin/models/${encodeURIComponent(domain)}/diff?from=${fromVersion}&to=${toVersion}`,
+  );
+}
+
+export function rollbackModel(
+  domain: string,
+  targetVersionNum: number,
+  reason?: string,
+): Promise<PublishResult> {
+  return apiFetch<PublishResult>(
+    `/api/v1/admin/models/${encodeURIComponent(domain)}/rollback`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ target_version_num: targetVersionNum, reason: reason ?? null }),
+    },
+  );
+}
+
+export function getDatasourceDrift(datasourceId: string): Promise<DriftReport> {
+  return apiFetch<DriftReport>(
+    `/api/v1/admin/datasources/${encodeURIComponent(datasourceId)}/drift`,
+  );
+}
+
+export function getModelDrift(domain: string): Promise<DriftReport> {
+  return apiFetch<DriftReport>(`/api/v1/admin/models/${encodeURIComponent(domain)}/drift`);
+}
+
+export function listExploratoryCandidates(params: {
+  domain_name?: string;
+  min_count?: number;
+  limit?: number;
+} = {}): Promise<ExploratoryCandidateListResponse> {
+  const qs = new URLSearchParams();
+  if (params.domain_name?.trim()) qs.set('domain_name', params.domain_name.trim());
+  if (typeof params.min_count === 'number') qs.set('min_count', String(params.min_count));
+  if (typeof params.limit === 'number') qs.set('limit', String(params.limit));
+  const query = qs.toString();
+  return apiFetch<ExploratoryCandidateListResponse>(
+    `/api/v1/admin/audit/exploratory-candidates${query ? `?${query}` : ''}`,
+  );
+}
+
+export function promoteExploratoryCandidate(
+  domain: string,
+  payload: {
+    sample_dsl: Record<string, unknown>;
+    metric_name?: string;
+    display_name?: string;
+    description?: string;
+    question?: string;
+    include_verified_query?: boolean;
+    save_as_draft?: boolean;
+  },
+): Promise<PromotionResponse> {
+  return apiFetch<PromotionResponse>(
+    `/api/v1/admin/models/${encodeURIComponent(domain)}/promote-candidate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}

@@ -21,9 +21,9 @@ _INSERT_AUDIT_SQL = """
 INSERT INTO query_audit_logs (
     query_id, trace_id, tenant_id, user_id, tool_name,
     domain_name, datasource_name, request_dsl, request_fingerprint, compiled_sql,
-    status, error_code, compile_ms, exec_ms, row_count, is_truncated
+    lineage_json, status, error_code, compile_ms, exec_ms, row_count, is_truncated
 )
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (query_id, created_at) DO NOTHING
 """
 
@@ -150,6 +150,9 @@ class AsyncPostgresAuditSink:
                 json.dumps(ev.request_payload, separators=(",", ":"), default=str),
                 ev.request_fingerprint,
                 ev.compiled_sql,
+                json.dumps(ev.lineage_metadata, separators=(",", ":"), default=str)
+                if ev.lineage_metadata
+                else None,
                 ev.status,
                 ev.error_code,
                 ev.compile_ms,
@@ -198,6 +201,7 @@ class AuditLogEntry(BaseModel):
     request_dsl: dict[str, Any] | None = None
     request_fingerprint: str | None = None
     compiled_sql: str | None = None
+    lineage_json: dict[str, Any] | None = None
     status: str
     error_code: str | None = None
     db_error_code: str | None = None
@@ -261,7 +265,7 @@ class PostgresAuditQueryStore:
         select_sql = (
             "SELECT query_id, trace_id, tenant_id, user_id, tool_name, "
             "domain_name, datasource_name, request_dsl, request_fingerprint, compiled_sql, "
-            "status, error_code, db_error_code, compile_ms, exec_ms, "
+            "lineage_json, status, error_code, db_error_code, compile_ms, exec_ms, "
             "row_count, is_truncated, created_at "
             f"FROM query_audit_logs {where_sql} "
             "ORDER BY created_at DESC LIMIT %s OFFSET %s"
@@ -287,6 +291,126 @@ class PostgresAuditQueryStore:
         )
 
 
+    async def get_by_query_id(
+        self,
+        query_id: str,
+        *,
+        caller: CallerContext,
+        is_platform_admin: bool = False,
+        include_compiled_sql: bool = True,
+    ) -> AuditLogEntry | None:
+        """Fetch the latest audit record for ``query_id`` scoped strictly to the caller."""
+        clauses = ["query_id = %s"]
+        params: list[Any] = [query_id]
+        if not is_platform_admin:
+            clauses.append("tenant_id = %s")
+            params.append(caller.tenant_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        select_sql = (
+            "SELECT query_id, trace_id, tenant_id, user_id, tool_name, "
+            "domain_name, datasource_name, request_dsl, request_fingerprint, compiled_sql, "
+            "lineage_json, status, error_code, db_error_code, compile_ms, exec_ms, "
+            "row_count, is_truncated, created_at "
+            f"FROM query_audit_logs {where_sql} "
+            "ORDER BY created_at DESC LIMIT 1"
+        )
+        async with self._db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(select_sql, tuple(params))
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        return _row_to_entry(
+            row,
+            can_view_compiled_sql=include_compiled_sql and caller.can_view_compiled_sql,
+        )
+
+    async def query_exploratory_candidates(
+        self,
+        *,
+        caller: CallerContext,
+        is_platform_admin: bool = False,
+        tenant_id: str | None = None,
+        domain_name: str | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        min_count: int = 1,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Cluster repeated successful exploratory queries by semantic request fingerprint."""
+        clauses = [
+            "tool_name = 'execute_exploratory_query'",
+            "status = 'success'",
+            "request_fingerprint IS NOT NULL",
+        ]
+        params: list[Any] = []
+        if not is_platform_admin:
+            clauses.append("tenant_id = %s")
+            params.append(caller.tenant_id)
+        elif tenant_id is not None:
+            clauses.append("tenant_id = %s")
+            params.append(tenant_id)
+        if domain_name is not None:
+            clauses.append("domain_name = %s")
+            params.append(domain_name)
+        if start_time is not None:
+            clauses.append("created_at >= %s")
+            params.append(start_time)
+        if end_time is not None:
+            clauses.append("created_at <= %s")
+            params.append(end_time)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        sql = f"""
+            SELECT
+                tenant_id,
+                domain_name,
+                datasource_name,
+                request_fingerprint,
+                COUNT(*)::integer AS occurrence_count,
+                COUNT(DISTINCT user_id)::integer AS distinct_users,
+                AVG(exec_ms)::double precision AS avg_exec_ms,
+                MAX(exec_ms)::integer AS max_exec_ms,
+                MAX(created_at) AS last_seen_at,
+                (ARRAY_AGG(request_dsl ORDER BY created_at DESC))[1] AS sample_dsl,
+                (ARRAY_AGG(query_id ORDER BY created_at DESC))[1] AS latest_query_id
+            FROM query_audit_logs
+            {where_sql}
+            GROUP BY tenant_id, domain_name, datasource_name, request_fingerprint
+            HAVING COUNT(*) >= %s
+            ORDER BY occurrence_count DESC, last_seen_at DESC
+            LIMIT %s
+        """
+        async with self._db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(sql, (*params, max(1, min_count), max(1, min(limit, 200))))
+            rows = await cur.fetchall()
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            raw_dsl = row[9]
+            if isinstance(raw_dsl, str):
+                sample_dsl = json.loads(raw_dsl)
+            elif raw_dsl is None:
+                sample_dsl = None
+            else:
+                sample_dsl = dict(raw_dsl)
+            results.append(
+                {
+                    "tenant_id": str(row[0]),
+                    "domain_name": row[1],
+                    "datasource_name": row[2],
+                    "request_fingerprint": str(row[3]),
+                    "occurrence_count": int(row[4]),
+                    "distinct_users": int(row[5]),
+                    "avg_exec_ms": round(float(row[6]), 2) if row[6] is not None else None,
+                    "max_exec_ms": int(row[7]) if row[7] is not None else None,
+                    "last_seen_at": row[8],
+                    "sample_dsl": sample_dsl,
+                    "latest_query_id": str(row[10]),
+                }
+            )
+        return results
+
+
 def _row_to_entry(row: tuple[Any, ...], *, can_view_compiled_sql: bool) -> AuditLogEntry:
     (
         query_id,
@@ -299,6 +423,7 @@ def _row_to_entry(row: tuple[Any, ...], *, can_view_compiled_sql: bool) -> Audit
         raw_request_dsl,
         request_fingerprint,
         raw_compiled_sql,
+        raw_lineage_json,
         status_val,
         error_code,
         db_error_code,
@@ -316,6 +441,14 @@ def _row_to_entry(row: tuple[Any, ...], *, can_view_compiled_sql: bool) -> Audit
     else:
         request_dsl = dict(raw_request_dsl)
 
+    lineage_json: dict[str, Any] | None
+    if isinstance(raw_lineage_json, str):
+        lineage_json = json.loads(raw_lineage_json)
+    elif raw_lineage_json is None:
+        lineage_json = None
+    else:
+        lineage_json = dict(raw_lineage_json)
+
     return AuditLogEntry(
         query_id=str(query_id),
         trace_id=str(trace_id),
@@ -327,6 +460,7 @@ def _row_to_entry(row: tuple[Any, ...], *, can_view_compiled_sql: bool) -> Audit
         request_dsl=request_dsl,
         request_fingerprint=request_fingerprint,
         compiled_sql=raw_compiled_sql if can_view_compiled_sql else None,
+        lineage_json=lineage_json,
         status=str(status_val),
         error_code=error_code,
         db_error_code=db_error_code,

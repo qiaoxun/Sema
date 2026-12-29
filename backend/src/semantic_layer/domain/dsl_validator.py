@@ -9,6 +9,8 @@ from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
+from semantic_layer.auth.cls import evaluate_cls_access, resolve_cls_policy
+from semantic_layer.auth.context import CallerContext
 from semantic_layer.domain.dsl_schema import (
     DSLValidationError,
     FilterConditionDSL,
@@ -712,7 +714,13 @@ class DSLValidator:
     """Validates SemanticQueryDSL against a compiled DomainIR (FR-301)."""
 
     @classmethod
-    def validate(cls, dsl: SemanticQueryDSL, domain_ir: DomainIR) -> ValidatedDSL:
+    def validate(
+        cls,
+        dsl: SemanticQueryDSL,
+        domain_ir: DomainIR,
+        *,
+        caller: CallerContext | None = None,
+    ) -> ValidatedDSL:
         """Validate metrics, dimensions, enum aliases, operators, filters, and sorting."""
         if dsl.domain is not None and dsl.domain != domain_ir.domain:
             _raise_error(
@@ -786,6 +794,33 @@ class DSLValidator:
                     },
                     suggested_fix=f"Remove ':{granularity}' from '{dim_entry}'.",
                 )
+            if caller is not None:
+                action, _ = evaluate_cls_access(
+                    caller,
+                    sensitivity=resolved_dim.dimension.sensitivity,
+                    cls_policy=resolved_dim.dimension.cls_policy,
+                )
+                if action == "deny":
+                    _raise_error(
+                        "FIELD_ACCESS_DENIED",
+                        f"Access to dimension '{dim_entry}' is denied by column-level security.",
+                        http_status=403,
+                        retryable_by_agent=False,
+                        suggested_fix="Remove the restricted dimension from the query.",
+                    )
+                if action == "mask":
+                    policy = resolve_cls_policy(
+                        sensitivity=resolved_dim.dimension.sensitivity,
+                        cls_policy=resolved_dim.dimension.cls_policy,
+                    )
+                    if policy and not policy["allow_group_by"]:
+                        _raise_error(
+                            "CLS_GROUP_BY_DENIED",
+                            f"Grouping by masked dimension '{dim_entry}' is not permitted for your role.",
+                            http_status=403,
+                            retryable_by_agent=False,
+                            suggested_fix="Remove the sensitive dimension or request unmasked role access.",
+                        )
             resolved_dimensions[dim_entry] = resolved_dim
 
         # 3. Validate time_dimension
@@ -883,6 +918,33 @@ class DSLValidator:
                 anchor_entities,
                 scope_entity_key=scope_entity_key,
             )
+            if caller is not None:
+                action, _ = evaluate_cls_access(
+                    caller,
+                    sensitivity=dim_ref_obj.dimension.sensitivity,
+                    cls_policy=dim_ref_obj.dimension.cls_policy,
+                )
+                if action == "deny":
+                    _raise_error(
+                        "FIELD_ACCESS_DENIED",
+                        f"Filtering on dimension '{flt.field}' is denied by column-level security.",
+                        http_status=403,
+                        retryable_by_agent=False,
+                        suggested_fix="Remove the restricted filter from the query.",
+                    )
+                if action == "mask":
+                    policy = resolve_cls_policy(
+                        sensitivity=dim_ref_obj.dimension.sensitivity,
+                        cls_policy=dim_ref_obj.dimension.cls_policy,
+                    )
+                    if policy and not policy["allow_filter"]:
+                        _raise_error(
+                            "CLS_FILTER_DENIED",
+                            f"Filtering on masked dimension '{flt.field}' is not permitted to prevent value inference.",
+                            http_status=403,
+                            retryable_by_agent=False,
+                            suggested_fix="Remove the filter on the sensitive dimension or request unmasked role access.",
+                        )
             normalized_val = _validate_filter_value(
                 flt,
                 dim_ref_obj.dimension.type,

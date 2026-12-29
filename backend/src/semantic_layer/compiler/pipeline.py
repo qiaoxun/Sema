@@ -7,6 +7,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import sqlglot
 from sqlglot import exp
 
+from semantic_layer.auth.cls import MaskStrategy, evaluate_cls_access
 from semantic_layer.compiler.ast_guard import ASTGuard
 from semantic_layer.compiler.cte_builder import (
     CTEBuilder,
@@ -92,6 +93,7 @@ class OutputColumnSpec:
     type: str
     role: Literal["dimension", "time_dimension", "metric"]
     non_additive: bool = False
+    mask_strategy: MaskStrategy | None = None
 
 
 @dataclass(slots=True)
@@ -109,6 +111,7 @@ class CompiledQuery:
     applied_filters: list[str] = field(default_factory=list)
     metric_definitions: dict[str, str] = field(default_factory=dict)
     audit_metadata: list[dict[str, str]] = field(default_factory=list)
+    masked_columns: list[str] = field(default_factory=list)
     ast: exp.Expression = field(default_factory=exp.Select)
 
 
@@ -290,8 +293,8 @@ class CompilerPipeline:
             else SemanticQueryDSL.model_validate(dsl)
         )
 
-        # Stage 1: DSL validation & enum normalization
-        validated = DSLValidator.validate(dsl_model, domain_ir)
+        # Stage 1: DSL validation, CLS enforcement & enum normalization
+        validated = DSLValidator.validate(dsl_model, domain_ir, caller=caller_context)
         cap = (
             min(max_limit_rows, self._max_limit_rows)
             if max_limit_rows is not None
@@ -623,14 +626,29 @@ class CompilerPipeline:
 
         sql, bind_params, lineage_sql = render_query(final_ast, bind_ctx, dialect)
 
-        columns: list[OutputColumnSpec] = [
-            OutputColumnSpec(
-                name=item.output_name,
-                type=item.dim_ref.dimension.type,
-                role=item.role,
+        masked_columns: list[str] = []
+        columns: list[OutputColumnSpec] = []
+        for item in projected_items:
+            action, mask_strat = (
+                evaluate_cls_access(
+                    caller_context,
+                    sensitivity=item.dim_ref.dimension.sensitivity,
+                    cls_policy=item.dim_ref.dimension.cls_policy,
+                )
+                if caller_context is not None
+                else ("allow_raw", None)
             )
-            for item in projected_items
-        ]
+            effective_mask: MaskStrategy | None = mask_strat if action == "mask" else None
+            if effective_mask is not None:
+                masked_columns.append(item.output_name)
+            columns.append(
+                OutputColumnSpec(
+                    name=item.output_name,
+                    type=item.dim_ref.dimension.type,
+                    role=item.role,
+                    mask_strategy=effective_mask,
+                )
+            )
         for metric_name in metric_plan.requested_metrics:
             columns.append(
                 OutputColumnSpec(
@@ -653,5 +671,6 @@ class CompilerPipeline:
             applied_filters=cte_result.applied_filters,
             metric_definitions=cte_result.metric_definitions,
             audit_metadata=audit_metadata,
+            masked_columns=masked_columns,
             ast=final_ast,
         )

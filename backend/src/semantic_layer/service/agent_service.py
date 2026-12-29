@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlglot import exp
+from sqlglot import exp, parse_one
 
 from semantic_layer.auth.context import CallerContext
 from semantic_layer.compiler.cte_builder import _virtual_view_cte_name
@@ -305,6 +305,7 @@ class AuditEvent(BaseModel):
     request_payload: dict[str, Any] = Field(default_factory=dict)
     request_fingerprint: str | None = None
     compiled_sql: str | None = None
+    lineage_metadata: dict[str, Any] = Field(default_factory=dict)
     status: AuditStatus
     error_code: str | None = None
     compile_ms: int | None = None
@@ -318,6 +319,53 @@ class AuditSink(Protocol):
     """Async sink for recording redacted agent tool audit events."""
 
     async def record(self, event: AuditEvent) -> None: ...
+
+
+@runtime_checkable
+class AuditQueryStore(Protocol):
+    """Read store supporting tenant-scoped single-query lineage lookups."""
+
+    async def get_by_query_id(
+        self,
+        query_id: str,
+        *,
+        caller: CallerContext,
+        is_platform_admin: bool = False,
+        include_compiled_sql: bool = True,
+    ) -> Any | None: ...
+
+
+def _extract_physical_tables(
+    sql_text: str | None,
+    *,
+    ast: exp.Expression | None = None,
+    dialect: str | None = None,
+) -> list[str]:
+    """Extract referenced physical table identifiers excluding CTE aliases."""
+    expr: exp.Expression | None = ast
+    if expr is None and sql_text:
+        sg_dialect = "postgres" if dialect == "postgresql" else dialect
+        try:
+            expr = parse_one(sql_text, read=sg_dialect) if sg_dialect else parse_one(sql_text)
+        except Exception:  # noqa: BLE001 — fallback gracefully if SQL dialect parse fails
+            return []
+    if expr is None:
+        return []
+    cte_names = {
+        cte.alias_or_name.lower()
+        for cte in expr.find_all(exp.CTE)
+        if cte.alias_or_name
+    }
+    tables: set[str] = set()
+    for table in expr.find_all(exp.Table):
+        name = table.name
+        if not name:
+            continue
+        if not table.db and not table.catalog and name.lower() in cte_names:
+            continue
+        parts = [p for p in (table.catalog, table.db, name) if p]
+        tables.add(".".join(parts))
+    return sorted(tables)
 
 
 class NoopAuditSink:
@@ -453,6 +501,7 @@ class AgentToolService:
         query_executor: QueryExecutor | None = None,
         adapter_resolver: WarehouseAdapterResolver | None = None,
         audit_sink: AuditSink | None = None,
+        audit_query_store: AuditQueryStore | None = None,
         max_limit_rows: int = 5000,
     ) -> None:
         if ir_resolver is None:
@@ -478,6 +527,7 @@ class AgentToolService:
         self._query_executor = query_executor or QueryExecutor()
         self._adapter_resolver = adapter_resolver
         self._audit_sink: AuditSink = audit_sink or NoopAuditSink()
+        self._audit_query_store = audit_query_store
         self._max_limit_rows = max_limit_rows
 
     def update_runtime_config(
@@ -876,6 +926,7 @@ class AgentToolService:
             try:
                 # Authorize and validate against published IR before resolving warehouse adapters.
                 validated = ExploratoryQueryValidator.validate(dsl, domain_ir, caller)
+                fingerprint = _semantic_exploratory_fingerprint(dsl)
                 adapter: AsyncSQLAdapter | None = None
                 grants: Iterable[str] | None = None
                 if self._adapter_resolver is not None:
@@ -1048,6 +1099,24 @@ class AgentToolService:
                 datasource=datasource,
                 request_payload=sanitized_payload,
                 request_fingerprint=fingerprint,
+                compiled_sql=compiled.sql,
+                lineage_metadata={
+                    "governance_status": "unverified",
+                    "dialect": dialect,
+                    "root_entity": validated.root_entity_key,
+                    "physical_tables": _extract_physical_tables(
+                        compiled.sql, ast=compiled.ast, dialect=dialect
+                    ),
+                    "join_paths": join_paths,
+                    "applied_filters": [
+                        item["field"] for item in validated.normalized_filters()
+                    ],
+                    "mandatory_filter_policies": list(validated.mandatory_filter_names),
+                    "caveats": [
+                        "This result uses ad hoc aggregations, not governed metrics."
+                    ],
+                    "dry_run": dsl.dry_run,
+                },
                 status="success",
                 compile_ms=compile_ms,
                 exec_ms=exec_ms,
@@ -1258,6 +1327,18 @@ class AgentToolService:
                 domain_name=domain_name,
                 datasource=datasource,
                 request_payload=sanitized_payload,
+                compiled_sql=compiled.sql,
+                lineage_metadata={
+                    "governance_status": "verified",
+                    "dialect": dialect,
+                    "physical_tables": _extract_physical_tables(
+                        compiled.sql, ast=compiled.ast, dialect=dialect
+                    ),
+                    "metric_definitions": dict(compiled.metric_definitions),
+                    "applied_filters": applied_filters,
+                    "masked_columns": list(getattr(compiled, "masked_columns", ())),
+                    "dry_run": dsl_model.dry_run,
+                },
                 status="success",
                 compile_ms=compile_ms,
                 exec_ms=exec_ms,
@@ -1272,32 +1353,112 @@ class AgentToolService:
         request: ExplainQueryLineageRequest,
         caller: CallerContext,
     ) -> ExplainQueryLineageResponse:
-        """Reserved P1 endpoint returning 501 FEATURE_NOT_AVAILABLE in V1.0."""
+        """Return physical tables, formulas, applied filters, and redacted SQL for a past query_id."""
         payload = _sanitize_mapping(request.model_dump(mode="json"))
-        err = AgentServiceError(
-            AgentToolErrorPayload(
-                error_code="FEATURE_NOT_AVAILABLE",
-                http_status=501,
-                retryable_by_agent=False,
-                message="Query lineage explanation is not available in V1.0.",
-                details={"query_id": request.query_id},
-                suggested_fix="Use the lineage_summary returned by execute_semantic_query.",
-                trace_id=caller.trace_id,
+        if self._audit_query_store is None:
+            err = AgentServiceError(
+                AgentToolErrorPayload(
+                    error_code="FEATURE_NOT_AVAILABLE",
+                    http_status=501,
+                    retryable_by_agent=False,
+                    message="Query lineage store is not configured.",
+                    details={"query_id": request.query_id},
+                    suggested_fix="Use the lineage_summary returned by execute_semantic_query.",
+                    trace_id=caller.trace_id,
+                )
             )
-        )
-        await self._emit_audit(
-            AuditEvent(
-                query_id=request.query_id,
-                trace_id=caller.trace_id,
-                tenant_id=caller.tenant_id,
-                user_id=caller.user_id,
-                tool_name="explain_query_lineage",
-                request_payload=payload,
-                status=_audit_status_for_error(err.error),
-                error_code=err.error_code,
+            await self._emit_audit(
+                AuditEvent(
+                    query_id=request.query_id,
+                    trace_id=caller.trace_id,
+                    tenant_id=caller.tenant_id,
+                    user_id=caller.user_id,
+                    tool_name="explain_query_lineage",
+                    request_payload=payload,
+                    status=_audit_status_for_error(err.error),
+                    error_code=err.error_code,
+                )
             )
+            raise err
+
+        entry = await self._audit_query_store.get_by_query_id(
+            request.query_id,
+            caller=caller,
+            is_platform_admin=False,
+            include_compiled_sql=caller.can_view_compiled_sql,
         )
-        raise err
+        if entry is None:
+            err = AgentServiceError(
+                AgentToolErrorPayload(
+                    error_code="QUERY_NOT_FOUND",
+                    http_status=404,
+                    retryable_by_agent=False,
+                    message=f"No audit lineage record found for query_id '{request.query_id}'.",
+                    details={"query_id": request.query_id},
+                    suggested_fix="Verify the query_id belongs to your tenant and is within the audit retention window.",
+                    trace_id=caller.trace_id,
+                )
+            )
+            await self._emit_audit(
+                AuditEvent(
+                    query_id=request.query_id,
+                    trace_id=caller.trace_id,
+                    tenant_id=caller.tenant_id,
+                    user_id=caller.user_id,
+                    tool_name="explain_query_lineage",
+                    request_payload=payload,
+                    status="validation_error",
+                    error_code=err.error_code,
+                )
+            )
+            raise err
+
+        stored_lineage = dict(getattr(entry, "lineage_json", None) or {})
+        raw_sql = getattr(entry, "compiled_sql", None)
+        dialect = stored_lineage.get("dialect")
+        physical_tables = stored_lineage.get("physical_tables") or _extract_physical_tables(
+            raw_sql, dialect=dialect if isinstance(dialect, str) else None
+        )
+        governance_status = stored_lineage.get(
+            "governance_status",
+            "unverified"
+            if getattr(entry, "tool_name", None) == "execute_exploratory_query"
+            else "verified",
+        )
+        created_at = getattr(entry, "created_at", None)
+        lineage: dict[str, Any] = {
+            "tool_name": getattr(entry, "tool_name", None),
+            "domain": getattr(entry, "domain_name", None),
+            "datasource": getattr(entry, "datasource_name", None),
+            "status": getattr(entry, "status", None),
+            "governance_status": governance_status,
+            "physical_tables": list(physical_tables),
+            "metric_definitions": dict(stored_lineage.get("metric_definitions") or {}),
+            "applied_filters": list(stored_lineage.get("applied_filters") or []),
+            "join_paths": list(stored_lineage.get("join_paths") or []),
+            "mandatory_filter_policies": list(
+                stored_lineage.get("mandatory_filter_policies") or []
+            ),
+            "caveats": list(stored_lineage.get("caveats") or []),
+            "masked_columns": list(stored_lineage.get("masked_columns") or []),
+            "request_dsl": getattr(entry, "request_dsl", None),
+            "compiled_sql": raw_sql if caller.can_view_compiled_sql else None,
+            "compile_ms": getattr(entry, "compile_ms", None),
+            "exec_ms": getattr(entry, "exec_ms", None),
+            "row_count": getattr(entry, "row_count", None),
+            "is_truncated": getattr(entry, "is_truncated", None),
+            "error_code": getattr(entry, "error_code", None),
+            "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
+        }
+        if stored_lineage.get("root_entity") is not None:
+            lineage["root_entity"] = stored_lineage["root_entity"]
+
+        return ExplainQueryLineageResponse(
+            query_id=request.query_id,
+            trace_id=getattr(entry, "trace_id", None) or caller.trace_id,
+            status="ok",
+            lineage=lineage,
+        )
 
 
 __all__ = [

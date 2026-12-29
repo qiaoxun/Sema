@@ -184,7 +184,9 @@ async def test_executes_unverified_query_and_emits_one_sanitized_audit_event() -
     assert len(audit.events) == 1
     assert audit.events[0].status == "success"
     assert audit.events[0].tool_name == "execute_exploratory_query"
-    assert audit.events[0].compiled_sql is None
+    assert audit.events[0].compiled_sql is not None
+    assert "%s" in audit.events[0].compiled_sql
+    assert audit.events[0].request_fingerprint is not None
 
 
 @pytest.mark.asyncio

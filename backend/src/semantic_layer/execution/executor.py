@@ -207,8 +207,14 @@ class QueryExecutor:
                 await self._cancel_best_effort(compiled_query.dialect, adapter, backend_id)
                 raise QueryTimeoutError() from exc
 
+            mask_strategies = {
+                col.name: col.mask_strategy
+                for col in getattr(compiled_query, "columns", ())
+                if getattr(col, "mask_strategy", None) is not None
+            }
             formatted = ResultFormatter(limit, self.max_payload_bytes).format(
-                _rows_from_result(raw_rows)
+                _rows_from_result(raw_rows),
+                mask_strategies=mask_strategies or None,
             )
             execution_metadata = {
                 "backend_id": backend_id,

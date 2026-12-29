@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+from semantic_layer.auth.cls import evaluate_cls_access
 from semantic_layer.auth.context import CallerContext
 from semantic_layer.domain.dsl_schema import DSLValidationError, SelfHealingError
 from semantic_layer.domain.ir import DomainIR, EdgeIR, EntityIR, MetricIR
@@ -196,8 +197,19 @@ def _build_dimension_detail(
     dim: DimensionDef,
     *,
     enum_preview_limit: int,
+    caller: CallerContext | None = None,
 ) -> DimensionDetailModel:
-    items = list(dim.enum_mapping.items())
+    action, mask_strategy = (
+        evaluate_cls_access(
+            caller,
+            sensitivity=dim.sensitivity,
+            cls_policy=dim.cls_policy,
+        )
+        if caller is not None
+        else ("allow_raw", None)
+    )
+    is_masked = action == "mask"
+    items = [] if is_masked else list(dim.enum_mapping.items())
     truncated = len(items) > enum_preview_limit
     preview_items = items[:enum_preview_limit]
     return DimensionDetailModel(
@@ -205,7 +217,10 @@ def _build_dimension_detail(
         type=dim.type,
         description=dim.description,
         granularity=_dimension_granularity(dim),
-        allow_live_lookup=dim.allow_live_lookup,
+        allow_live_lookup=False if is_masked else dim.allow_live_lookup,
+        sensitivity=dim.sensitivity,
+        masked=is_masked,
+        mask_strategy=mask_strategy if is_masked else None,
         enum_preview=[
             EnumPreviewItem(value=str(code), aliases=[str(a) for a in aliases])
             for code, aliases in preview_items
@@ -311,12 +326,25 @@ def _build_entity_detail(
     enum_preview_limit: int,
     max_relationship_depth: int,
     max_relationship_paths: int,
+    caller: CallerContext | None = None,
 ) -> EntityDetailModel:
-    visible_dims = [
-        _build_dimension_detail(dim, enum_preview_limit=enum_preview_limit)
-        for dim in entity.dimensions.values()
-        if not dim.hidden
-    ]
+    visible_dims: list[DimensionDetailModel] = []
+    for dim in entity.dimensions.values():
+        if dim.hidden:
+            continue
+        if caller is not None:
+            action, _ = evaluate_cls_access(
+                caller,
+                sensitivity=dim.sensitivity,
+                cls_policy=dim.cls_policy,
+            )
+            if action == "deny":
+                continue
+        visible_dims.append(
+            _build_dimension_detail(
+                dim, enum_preview_limit=enum_preview_limit, caller=caller
+            )
+        )
     relationships = _collect_relationship_paths(
         entity_key,
         domain_ir,
@@ -514,6 +542,7 @@ class ModelDetailsService:
                         enum_preview_limit=self._enum_preview_limit,
                         max_relationship_depth=self._max_relationship_depth,
                         max_relationship_paths=self._max_relationship_paths,
+                        caller=caller,
                     )
                 )
 
