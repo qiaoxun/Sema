@@ -199,7 +199,7 @@ export function ScaffoldFromTableModal({
           <div>
             <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[var(--sl-accent)]">
               <Sparkles className="w-3.5 h-3.5" />
-              <span>VISUAL TABLE SCAFFOLD</span>
+              <span>{t('models.scaffold.eyebrow')}</span>
             </div>
             <h3 id="scaffold-modal-title" className="text-base font-bold tracking-tight">
               {t('models.scaffold.title')}

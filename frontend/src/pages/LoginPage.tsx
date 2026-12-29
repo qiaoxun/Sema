@@ -169,7 +169,7 @@ export function LoginPage() {
             <div className="px-6 py-5 border-b border-[var(--sl-border)] bg-[var(--sl-surface-elevated)]">
               <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-widest text-[var(--sl-accent)] mb-1.5">
                 <KeyRound className="w-3.5 h-3.5" />
-                <span>ZERO-TRUST AUTHENTICATION</span>
+                <span>{t('login.eyebrow')}</span>
               </div>
               <h1 className="text-xl font-bold tracking-tight">{t('login.title')}</h1>
               <p className="mt-1 text-sm text-[var(--sl-ink-muted)]">

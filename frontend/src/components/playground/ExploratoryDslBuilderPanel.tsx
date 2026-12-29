@@ -25,11 +25,6 @@ const allFilterOperators: FilterConditionDSL['operator'][] = [
 const havingOperators: FilterConditionDSL['operator'][] = ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'between'];
 const granularities: TimeGranularity[] = ['day', 'week', 'month', 'quarter', 'year', 'hour', 'raw', 'none'];
 
-function useCopy() {
-  const { locale } = useI18n();
-  return (english: string, chinese: string) => locale === 'zh-CN' ? chinese : english;
-}
-
 function cloneDsl(dsl: ExploratoryQueryDSL): ExploratoryQueryDSL {
   return JSON.parse(JSON.stringify(dsl)) as ExploratoryQueryDSL;
 }
@@ -85,7 +80,6 @@ function compatibleFunctions(metadata: ExploratoryMetadataModel | null | undefin
 }
 
 export function ExploratoryDslBuilderPanel({ dsl, onChange, onExecute, isExecuting, metadata }: Props) {
-  const copy = useCopy();
   const { t } = useI18n();
   const errorId = useId();
   const [mode, setMode] = useState<Mode>('visual');
@@ -102,9 +96,9 @@ export function ExploratoryDslBuilderPanel({ dsl, onChange, onExecute, isExecuti
   const parseRaw = (): ExploratoryQueryDSL | null => {
     try {
       const parsed = JSON.parse(raw) as ExploratoryQueryDSL;
-      if (!parsed.domain || !parsed.root_entity || !parsed.purpose || !Array.isArray(parsed.aggregations) || parsed.aggregations.length === 0) throw new Error(copy('A domain, root entity, purpose, and aggregation are required.', '请填写语义域、根实体、查询目的和至少一项聚合。'));
+      if (!parsed.domain || !parsed.root_entity || !parsed.purpose || !Array.isArray(parsed.aggregations) || parsed.aggregations.length === 0) throw new Error(t('playground.exp.validationRequired'));
       setJsonError(null); onChange(parsed); return parsed;
-    } catch (error) { setJsonError(error instanceof Error ? error.message : copy('Invalid JSON.', 'JSON 格式无效。')); return null; }
+    } catch (error) { setJsonError(error instanceof Error ? error.message : t('playground.exp.invalidJson')); return null; }
   };
   const execute = (dryRun: boolean) => {
     if (!metadataAvailable) return;
@@ -133,15 +127,15 @@ export function ExploratoryDslBuilderPanel({ dsl, onChange, onExecute, isExecuti
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded bg-[var(--sl-accent-soft)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--sl-accent)]">DSL</span>
-            <h3 className="text-sm font-bold tracking-tight">{copy('Exploratory Aggregation', '探索性聚合')}</h3>
+            <h3 className="text-sm font-bold tracking-tight">{t('playground.exploratoryMode')}</h3>
           </div>
-          <p className="mt-1 text-xs text-[var(--sl-ink-muted)]">{copy('Ad hoc calculations are always unverified.', '即席计算结果均未经验证。')}</p>
+          <p className="mt-1 text-xs text-[var(--sl-ink-muted)]">{t('playground.exp.subtitle')}</p>
         </div>
-        <div role="group" aria-label={copy('Editor mode', '编辑模式')} className="exp-switch">
+        <div role="group" aria-label={t('playground.exp.editorModeAria')} className="exp-switch">
           {(['visual', 'json'] as const).map((item) => (
             <button key={item} type="button" data-testid={`exploratory-mode-${item}`} aria-pressed={mode === item} onClick={() => setMode(item)}>
               {item === 'visual' ? <FormInput /> : <Code2 />}
-              {item === 'visual' ? copy('Visual', '表单构建') : copy('Raw JSON', 'JSON 源码')}
+              {item === 'visual' ? t('playground.dslModeVisual') : t('playground.dslModeJson')}
             </button>
           ))}
         </div>
@@ -149,11 +143,11 @@ export function ExploratoryDslBuilderPanel({ dsl, onChange, onExecute, isExecuti
       <div className="space-y-4 p-4">
         {!metadataAvailable && (
           <p role="status" data-testid="exploratory-metadata-unavailable" className="exp-notice bg-[var(--sl-amber-soft)] text-[var(--sl-amber)]">
-            <AlertCircle />{copy('Exploration is unavailable because authorized discovery metadata was not returned.', '未获取到有权访问的元数据，暂时无法执行探索性查询。')}
+            <AlertCircle />{t('playground.exp.metadataUnavailable')}
           </p>
         )}
         {mode === 'json' ? <>
-          <label>{copy('Exploratory query JSON', '探索性查询 JSON')}
+          <label>{t('playground.exp.jsonLabel')}
             <textarea data-testid="exploratory-json-input" value={raw} spellCheck={false} aria-invalid={!!jsonError}
               aria-describedby={jsonError ? errorId : undefined} className="min-h-72 resize-y"
               onChange={(event) => { setRaw(event.target.value); setJsonError(null); }} />
@@ -161,36 +155,36 @@ export function ExploratoryDslBuilderPanel({ dsl, onChange, onExecute, isExecuti
           {jsonError && <p id={errorId} data-testid="exploratory-json-error" role="alert" className="exp-notice bg-[var(--sl-crimson-soft)] text-[var(--sl-crimson)]"><AlertCircle />{jsonError}</p>}
         </> : <>
           <section>
-            <h4>{copy('Source', '数据来源')}</h4>
+            <h4>{t('playground.exp.sourceHeading')}</h4>
             <div className="exp-grid">
-              <label>{copy('Domain', '语义域')}
-                <select value={dsl.domain} onChange={(event) => update((next) => { next.domain = event.target.value; next.root_entity = metadata?.domains.find((item) => item.domain === event.target.value)?.entities[0]?.name ?? ''; next.aggregations = next.aggregations.map((agg) => agg.field ? { ...agg, field: null, function: 'count_rows' } : agg); })}><option value="">{copy('Select domain', '选择语义域')}</option>{metadata?.domains.map((item) => <option key={item.domain} value={item.domain}>{item.domain}</option>)}</select>
+              <label>{t('playground.exp.domainLabel')}
+                <select value={dsl.domain} onChange={(event) => update((next) => { next.domain = event.target.value; next.root_entity = metadata?.domains.find((item) => item.domain === event.target.value)?.entities[0]?.name ?? ''; next.aggregations = next.aggregations.map((agg) => agg.field ? { ...agg, field: null, function: 'count_rows' } : agg); })}><option value="">{t('playground.exp.selectDomain')}</option>{metadata?.domains.map((item) => <option key={item.domain} value={item.domain}>{item.domain}</option>)}</select>
               </label>
-              <label>{copy('Root entity', '根实体')}
-                <select data-testid="exploratory-root-entity" value={dsl.root_entity} onChange={(event) => update((next) => { next.root_entity = event.target.value; next.aggregations = next.aggregations.map((agg) => agg.field ? { ...agg, field: null, function: 'count_rows' } : agg); })}><option value="">{copy('Select root', '选择根实体')}</option>{roots.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select>
+              <label>{t('playground.exp.rootEntityLabel')}
+                <select data-testid="exploratory-root-entity" value={dsl.root_entity} onChange={(event) => update((next) => { next.root_entity = event.target.value; next.aggregations = next.aggregations.map((agg) => agg.field ? { ...agg, field: null, function: 'count_rows' } : agg); })}><option value="">{t('playground.exp.selectRoot')}</option>{roots.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select>
               </label>
             </div>
           </section>
           <section>
-            <h4>{copy('Query purpose', '查询目的')}</h4>
+            <h4>{t('playground.exp.purposeHeading')}</h4>
             <div className="exp-grid">
-              <label>{copy('User question', '用户问题')}
+              <label>{t('playground.exp.userQuestionLabel')}
                 <input value={dsl.purpose.user_question} onChange={(event) => update((next) => { next.purpose.user_question = event.target.value; })} />
               </label>
-              <label>{copy('Reason', '原因')}
+              <label>{t('playground.exp.reasonLabel')}
                 <input value={dsl.purpose.reason} onChange={(event) => update((next) => { next.purpose.reason = event.target.value; })} />
               </label>
-              <label className="exp-wide">{copy('Considered governed metrics (comma separated)', '已考虑的受治理指标（以逗号分隔）')}
+              <label className="exp-wide">{t('playground.exp.consideredMetricsLabel')}
                 <input value={dsl.purpose.considered_metrics.join(', ')} onChange={(event) => update((next) => { next.purpose.considered_metrics = event.target.value.split(',').map((item) => item.trim()).filter(Boolean); })} />
               </label>
             </div>
           </section>
           <section className="space-y-2">
             <div className="exp-section-head">
-              <h4>{copy('Aggregations', '聚合')}</h4>
-              <button type="button" className="exp-secondary" onClick={() => update((next) => { next.aggregations.push({ function: 'count_rows', field: null, alias: `aggregate_${next.aggregations.length + 1}`, filters: [] }); })}><Plus />{copy('Add aggregation', '添加聚合')}</button>
+              <h4>{t('playground.exp.aggregationsHeading')}</h4>
+              <button type="button" className="exp-secondary" onClick={() => update((next) => { next.aggregations.push({ function: 'count_rows', field: null, alias: `aggregate_${next.aggregations.length + 1}`, filters: [] }); })}><Plus />{t('playground.exp.addAggregation')}</button>
             </div>
-            {!dsl.aggregations.length && <p className="exp-empty">{copy('Add an aggregation to define the calculation.', '添加聚合以定义计算方式。')}</p>}
+            {!dsl.aggregations.length && <p className="exp-empty">{t('playground.exp.emptyAggregations')}</p>}
             {dsl.aggregations.map((aggregate, index) => {
               const allowed = compatibleFunctions(metadata, dsl.domain, dsl.root_entity, aggregate.field);
               const qualifiedValue = aggregate.field && !aggregate.field.includes('.') && root
@@ -198,20 +192,20 @@ export function ExploratoryDslBuilderPanel({ dsl, onChange, onExecute, isExecuti
                 : (aggregate.field ?? '');
               return <div key={index} data-testid={`exploratory-aggregate-${index}`} className="space-y-2 rounded-md border border-[var(--sl-border)] bg-[var(--sl-bg)] p-2.5">
                 <div className="exp-row exp-aggregation border-0 p-0">
-                  <label>{copy('Field', '字段')}
-                    <select value={qualifiedValue} onChange={(event) => update((next) => { const value = event.target.value || null; next.aggregations[index].field = value; next.aggregations[index].function = value ? (compatibleFunctions(metadata, next.domain, next.root_entity, value)[0] as ExploratoryAggregationFunction ?? 'count_non_null') : 'count_rows'; })}><option value="">{copy('count rows', '统计行数')}</option>{fieldOptions.map((field) => { const qualified = root ? `${root.name}.${field.name}` : field.name; return <option key={qualified} value={qualified}>{qualified}</option>; })}</select>
+                  <label>{t('playground.exp.fieldLabel')}
+                    <select value={qualifiedValue} onChange={(event) => update((next) => { const value = event.target.value || null; next.aggregations[index].field = value; next.aggregations[index].function = value ? (compatibleFunctions(metadata, next.domain, next.root_entity, value)[0] as ExploratoryAggregationFunction ?? 'count_non_null') : 'count_rows'; })}><option value="">{t('playground.exp.countRows')}</option>{fieldOptions.map((field) => { const qualified = root ? `${root.name}.${field.name}` : field.name; return <option key={qualified} value={qualified}>{qualified}</option>; })}</select>
                   </label>
-                  <label>{copy('Function', '函数')}
+                  <label>{t('playground.exp.functionLabel')}
                     <select value={aggregate.function} onChange={(event) => update((next) => { next.aggregations[index].function = event.target.value as ExploratoryAggregationFunction; })}>{(aggregate.field ? allowed : ['count_rows']).map((item) => <option key={item}>{item}</option>)}</select>
                   </label>
-                  <label>{copy('Alias', '别名')}
-                    <input aria-label={copy(`Aggregation ${index + 1} alias`, `聚合 ${index + 1} 的别名`)} value={aggregate.alias} onChange={(event) => update((next) => { next.aggregations[index].alias = event.target.value; })} />
+                  <label>{t('playground.exp.aliasLabel')}
+                    <input aria-label={t('playground.exp.aliasAria').replace('{index}', String(index + 1))} value={aggregate.alias} onChange={(event) => update((next) => { next.aggregations[index].alias = event.target.value; })} />
                   </label>
-                  <button type="button" className="exp-remove" onClick={() => update((next) => { next.aggregations = next.aggregations.filter((_, itemIndex) => itemIndex !== index); })}><Trash2 />{copy('Remove', '移除')}</button>
+                  <button type="button" className="exp-remove" onClick={() => update((next) => { next.aggregations = next.aggregations.filter((_, itemIndex) => itemIndex !== index); })}><Trash2 />{t('playground.exp.remove')}</button>
                 </div>
                 <FilterEditor
                   compact
-                  title={copy(`Aggregation ${index + 1} filters`, `聚合 ${index + 1} 筛选`)}
+                  title={t('playground.exp.aggregationFiltersTitle').replace('{index}', String(index + 1))}
                   operators={allFilterOperators}
                   items={aggregate.filters ?? []}
                   onAdd={() => update((next) => { next.aggregations[index].filters = [...(next.aggregations[index].filters ?? []), { field: '', operator: 'eq', value: '' }]; })}
@@ -221,51 +215,51 @@ export function ExploratoryDslBuilderPanel({ dsl, onChange, onExecute, isExecuti
             })}
           </section>
           <section>
-            <h4>{copy('Grouping', '分组')}</h4>
+            <h4>{t('playground.exp.groupingHeading')}</h4>
             <div className="exp-grid">
-              <label>{copy('Dimensions (entity.dimension, comma separated)', '维度（实体.维度，以逗号分隔）')}
+              <label>{t('playground.exp.dimensionsLabel')}
                 <input value={(dsl.dimensions ?? []).join(', ')} onChange={(event) => update((next) => { next.dimensions = event.target.value.split(',').map((item) => item.trim()).filter(Boolean); })} />
               </label>
-              <label>{copy('Time dimension', '时间维度')}
-                <input placeholder={copy('entity.date_field', '实体.时间字段')} value={dsl.time_dimension?.name ?? ''} onChange={(event) => update((next) => { const name = event.target.value.trim(); next.time_dimension = name ? { name, granularity: next.time_dimension?.granularity ?? 'day', date_range: next.time_dimension?.date_range ?? null } : null; })} />
+              <label>{t('playground.exp.timeDimensionLabel')}
+                <input placeholder={t('playground.exp.timeDimensionPlaceholder')} value={dsl.time_dimension?.name ?? ''} onChange={(event) => update((next) => { const name = event.target.value.trim(); next.time_dimension = name ? { name, granularity: next.time_dimension?.granularity ?? 'day', date_range: next.time_dimension?.date_range ?? null } : null; })} />
               </label>
               {dsl.time_dimension?.name && <>
-                <label>{copy('Granularity', '时间粒度')}
+                <label>{t('playground.dslGranularityLabel')}
                   <select value={dsl.time_dimension.granularity ?? 'day'} onChange={(event) => update((next) => { if (next.time_dimension) next.time_dimension.granularity = event.target.value as TimeGranularity; })}>
                     {granularities.map((g) => <option key={g} value={g}>{g}</option>)}
                   </select>
                 </label>
                 <div className="grid grid-cols-2 gap-2">
-                  <label>{copy('Start date', '开始日期')}
+                  <label>{t('playground.dslDateStartLabel')}
                     <input type="date" value={dsl.time_dimension.date_range?.[0] ?? ''} onChange={(event) => update((next) => { if (!next.time_dimension) return; const start = event.target.value; const end = next.time_dimension.date_range?.[1] ?? ''; next.time_dimension.date_range = start && end ? [start, end] : start ? [start, ''] : null; })} />
                   </label>
-                  <label>{copy('End date', '结束日期')}
+                  <label>{t('playground.dslDateEndLabel')}
                     <input type="date" value={dsl.time_dimension.date_range?.[1] ?? ''} onChange={(event) => update((next) => { if (!next.time_dimension) return; const start = next.time_dimension.date_range?.[0] ?? ''; const end = event.target.value; next.time_dimension.date_range = start && end ? [start, end] : end ? ['', end] : null; })} />
                   </label>
                 </div>
               </>}
             </div>
           </section>
-          <FilterEditor title={copy('Top-level filters', '聚合前筛选')} operators={allFilterOperators} items={dsl.filters ?? []} onAdd={() => addFilter('filters')} onChange={(items) => update((next) => { next.filters = items; })} />
-          <FilterEditor title={copy('HAVING (aggregation aliases)', 'HAVING（聚合别名）')} operators={havingOperators} items={dsl.having ?? []} onAdd={() => addFilter('having')} onChange={(items) => update((next) => { next.having = items; })} />
+          <FilterEditor title={t('playground.exp.topLevelFiltersTitle')} operators={allFilterOperators} items={dsl.filters ?? []} onAdd={() => addFilter('filters')} onChange={(items) => update((next) => { next.filters = items; })} />
+          <FilterEditor title={t('playground.exp.havingTitle')} operators={havingOperators} items={dsl.having ?? []} onAdd={() => addFilter('having')} onChange={(items) => update((next) => { next.having = items; })} />
           <section>
-            <h4>{copy('Query options', '查询选项')}</h4>
+            <h4>{t('playground.exp.optionsHeading')}</h4>
             <div className="exp-grid">
-              <label>{copy('Join hints (JSON)', '关联提示（JSON）')}
+              <label>{t('playground.exp.joinHintsLabel')}
                 <input value={JSON.stringify(dsl.join_hints ?? {})} onChange={(event) => { try { const hints = JSON.parse(event.target.value) as Record<string, string>; update((next) => { next.join_hints = hints; }); } catch { /* retain previous safe value */ } }} />
               </label>
-              <label>{copy('Order by (field:direction, comma separated)', '排序（字段:方向，以逗号分隔）')}
+              <label>{t('playground.exp.orderByLabel')}
                 <input value={(dsl.order_by ?? []).map((item) => `${item.field}:${item.direction}`).join(', ')} onChange={(event) => update((next) => { next.order_by = event.target.value.split(',').map((item) => item.trim()).filter(Boolean).map((item) => { const [field, direction] = item.split(':'); return { field, direction: direction === 'asc' ? 'asc' : 'desc' }; }); })} />
               </label>
-              <label>{copy('Limit', '行数上限')}
+              <label>{t('playground.dslLimitLabel')}
                 <input type="number" min="1" max="5000" value={dsl.limit ?? 500} onChange={(event) => update((next) => { next.limit = Math.max(1, Math.min(5000, Number(event.target.value) || 500)); })} />
               </label>
             </div>
           </section>
         </>}
         <footer aria-busy={isExecuting} className="flex flex-wrap justify-end gap-2.5 border-t border-[var(--sl-border)] pt-3">
-          <button type="button" className="exp-secondary" data-testid="exploratory-dry-run-btn" disabled={isExecuting || !metadataAvailable} onClick={() => execute(true)}><Eye />{copy('Dry run', 'Dry Run（预览 SQL）')}</button>
-          <button type="button" className="exp-primary bg-[var(--sl-accent)] text-white dark:text-[#0C1014]" data-testid="exploratory-execute-btn" disabled={isExecuting || !metadataAvailable} onClick={() => execute(false)}><Play />{isExecuting ? t('playground.dslExecutingBtn') : copy('Execute unverified query', '执行未经验证的查询')}</button>
+          <button type="button" className="exp-secondary" data-testid="exploratory-dry-run-btn" disabled={isExecuting || !metadataAvailable} onClick={() => execute(true)}><Eye />{t('playground.exp.dryRun')}</button>
+          <button type="button" className="exp-primary bg-[var(--sl-accent)] text-white dark:text-[#0C1014]" data-testid="exploratory-execute-btn" disabled={isExecuting || !metadataAvailable} onClick={() => execute(false)}><Play />{isExecuting ? t('playground.dslExecutingBtn') : t('playground.exp.execute')}</button>
         </footer>
       </div>
     </section>
@@ -287,27 +281,27 @@ function FilterEditor({
   onChange: (items: FilterConditionDSL[]) => void;
   compact?: boolean;
 }) {
-  const copy = useCopy();
+  const { t } = useI18n();
   return (
     <section className={compact ? 'space-y-1.5 border-t border-[var(--sl-border)] pt-2' : 'space-y-2'} aria-label={title}>
       <div className="exp-section-head">
         <h4>{title}</h4>
-        <button type="button" className="exp-secondary" onClick={onAdd}><Plus />{copy('Add filter', '添加筛选')}</button>
+        <button type="button" className="exp-secondary" onClick={onAdd}><Plus />{t('playground.exp.addFilter')}</button>
       </div>
-      {!items.length && !compact && <p className="exp-empty">{copy('No filters applied.', '未设置筛选条件。')}</p>}
+      {!items.length && !compact && <p className="exp-empty">{t('playground.resultNoAppliedFilters')}</p>}
       {items.map((item, index) => {
         const valueless = item.operator === 'is_null' || item.operator === 'is_not_null';
         return <div className="exp-row exp-aggregation" key={index}>
-          <label>{copy('Field or alias', '字段或别名')}
-            <input value={item.field} placeholder={copy('field or alias', '字段或别名')} onChange={(event) => onChange(items.map((current, currentIndex) => currentIndex === index ? { ...current, field: event.target.value } : current))} />
+          <label>{t('playground.exp.fieldOrAliasLabel')}
+            <input value={item.field} placeholder={t('playground.exp.fieldOrAliasPlaceholder')} onChange={(event) => onChange(items.map((current, currentIndex) => currentIndex === index ? { ...current, field: event.target.value } : current))} />
           </label>
-          <label>{copy('Operator', '运算符')}
+          <label>{t('playground.exp.operatorLabel')}
             <select value={item.operator} onChange={(event) => onChange(items.map((current, currentIndex) => currentIndex === index ? { ...current, operator: event.target.value as FilterConditionDSL['operator'] } : current))}>{operators.map((operator) => <option key={operator}>{operator}</option>)}</select>
           </label>
-          <label>{copy('Value', '值')}
-            <input disabled={valueless} value={valueless ? '' : formatFilterValue(item.value)} placeholder={valueless ? copy('N/A', '无需填值') : copy('value / JSON', '值 / JSON')} onChange={(event) => onChange(items.map((current, currentIndex) => currentIndex === index ? { ...current, value: event.target.value } : current))} />
+          <label>{t('playground.exp.valueLabel')}
+            <input disabled={valueless} value={valueless ? '' : formatFilterValue(item.value)} placeholder={valueless ? t('playground.exp.valueNotApplicable') : t('playground.exp.valuePlaceholder')} onChange={(event) => onChange(items.map((current, currentIndex) => currentIndex === index ? { ...current, value: event.target.value } : current))} />
           </label>
-          <button type="button" className="exp-remove" onClick={() => onChange(items.filter((_, currentIndex) => currentIndex !== index))}><Trash2 />{copy('Remove', '移除')}</button>
+          <button type="button" className="exp-remove" onClick={() => onChange(items.filter((_, currentIndex) => currentIndex !== index))}><Trash2 />{t('playground.exp.remove')}</button>
         </div>;
       })}
     </section>

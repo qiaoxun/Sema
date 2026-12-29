@@ -149,7 +149,7 @@ export function UsersPage() {
 
   function revokeSessions(user: ManagedUser) {
     setActionError('');
-    if (!window.confirm(`${t('users.revokeConfirm')} ${user.username}?`)) return;
+    if (!window.confirm(t('users.revokeConfirm').replace('{username}', user.username))) return;
     const reason = window.prompt(t('users.reasonPrompt'));
     if (reason && reason.trim().length >= 10) revokeMutation.mutate({ user, reason });
     else if (reason) setActionError(t('users.reasonTooShort'));

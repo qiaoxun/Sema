@@ -122,7 +122,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           </button>
         </div>
 
-        <nav aria-label="Primary" className="flex-1 p-2.5 space-y-1">
+        <nav aria-label={t('nav.primaryLabel')} className="flex-1 p-2.5 space-y-1">
           {visibleNavItems.map((item) => {
             const Icon = item.icon;
             return (

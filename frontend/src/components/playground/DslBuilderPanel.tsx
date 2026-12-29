@@ -331,7 +331,7 @@ export function DslBuilderPanel({
 
         <div
           role="tablist"
-          aria-label="DSL Editor Mode"
+          aria-label={t('playground.dslModeAriaLabel')}
           className="inline-flex rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] p-0.5"
         >
           <button
@@ -438,7 +438,7 @@ export function DslBuilderPanel({
                     <span>{metric}</span>
                     <button
                       type="button"
-                      aria-label={`Remove metric ${metric}`}
+                      aria-label={t('playground.dslRemoveMetricAria').replace('{metric}', metric)}
                       onClick={() => removeMetric(metric)}
                       className="hover:text-[var(--sl-crimson)]"
                     >
@@ -450,7 +450,7 @@ export function DslBuilderPanel({
               <div className="flex flex-wrap gap-2">
                 {availableMetrics.length > 0 && (
                   <select
-                    aria-label="Select available metric"
+                    aria-label={t('playground.dslSelectMetricAria')}
                     value=""
                     onChange={(e) => {
                       if (e.target.value) addMetric(e.target.value);
@@ -510,7 +510,7 @@ export function DslBuilderPanel({
                     <span>{dim}</span>
                     <button
                       type="button"
-                      aria-label={`Remove dimension ${dim}`}
+                      aria-label={t('playground.dslRemoveDimAria').replace('{dim}', dim)}
                       onClick={() => removeDimension(dim)}
                       className="text-[var(--sl-ink-muted)] hover:text-[var(--sl-crimson)]"
                     >
@@ -522,7 +522,7 @@ export function DslBuilderPanel({
               <div className="flex flex-wrap gap-2">
                 {dimensionSuggestions.length > 0 && (
                   <select
-                    aria-label="Select available dimension"
+                    aria-label={t('playground.dslSelectDimAria')}
                     value=""
                     onChange={(e) => {
                       if (e.target.value) addDimension(e.target.value);
@@ -645,7 +645,7 @@ export function DslBuilderPanel({
                       >
                         <input
                           type="text"
-                          aria-label={`Filter ${idx + 1} field`}
+                          aria-label={t('playground.dslFilterFieldAria').replace('{index}', String(idx + 1))}
                           value={flt.field}
                           onChange={(e) =>
                             updateFilter(idx, { field: e.target.value })
@@ -654,7 +654,7 @@ export function DslBuilderPanel({
                           className="sm:col-span-4 px-2.5 py-1 rounded border border-[var(--sl-border-strong)] bg-[var(--sl-surface)] text-xs font-mono text-[var(--sl-ink)]"
                         />
                         <select
-                          aria-label={`Filter ${idx + 1} operator`}
+                          aria-label={t('playground.dslFilterOperatorAria').replace('{index}', String(idx + 1))}
                           value={flt.operator}
                           onChange={(e) =>
                             updateFilter(idx, {
@@ -671,7 +671,7 @@ export function DslBuilderPanel({
                         </select>
                         <input
                           type="text"
-                          aria-label={`Filter ${idx + 1} value`}
+                          aria-label={t('playground.dslFilterValueAria').replace('{index}', String(idx + 1))}
                           disabled={valueDisabled}
                           value={valueDisabled ? '' : formatFilterValue(flt.value)}
                           onChange={(e) =>
@@ -684,7 +684,7 @@ export function DslBuilderPanel({
                         />
                         <button
                           type="button"
-                          aria-label={`Remove filter ${idx + 1}`}
+                          aria-label={t('playground.dslRemoveFilterAria').replace('{index}', String(idx + 1))}
                           onClick={() => removeFilter(idx)}
                           className="sm:col-span-1 inline-flex items-center justify-center p-1.5 rounded text-[var(--sl-ink-muted)] hover:text-[var(--sl-crimson)]"
                         >
