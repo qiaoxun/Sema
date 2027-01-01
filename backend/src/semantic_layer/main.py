@@ -6,6 +6,7 @@ from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from semantic_layer.agent.runner import AgentRunner
 from semantic_layer.api.admin_router import router as admin_router
 from semantic_layer.api.agent_router import router as agent_router
 from semantic_layer.api.auth_router import router as auth_router
@@ -174,6 +175,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     agent_service: AgentToolService | None = None,
+    agent_runner: AgentRunner | None = None,
 ) -> FastAPI:
     """Build the FastAPI application with lazy Settings resolution during lifespan."""
     if settings is not None:
@@ -387,6 +389,13 @@ def create_app(
             app_instance.state.rate_limiter = rate_limiter
             if getattr(app_instance.state, "agent_service", None) is None:
                 app_instance.state.agent_service = live_agent_service
+            if getattr(app_instance.state, "agent_runner", None) is None:
+                # Dark until llm_base_url/llm_model are configured; inner calls run as the caller.
+                app_instance.state.agent_runner = AgentRunner.from_settings(
+                    service=live_agent_service,
+                    settings=active_settings,
+                    audit_sink=audit_sink,
+                )
 
             settings_sync = SystemSettingsSync(
                 store=system_settings_store,
@@ -437,6 +446,8 @@ def create_app(
         application.state.settings = settings
     if agent_service is not None:
         application.state.agent_service = agent_service
+    if agent_runner is not None:
+        application.state.agent_runner = agent_runner
 
     cors_origins = list(
         settings.cors_allowed_origins

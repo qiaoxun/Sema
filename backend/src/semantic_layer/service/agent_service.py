@@ -387,7 +387,15 @@ def _audit_status_for_error(error: AgentToolErrorPayload) -> AuditStatus:
         return "rate_limited"
     if code == "QUERY_TIMEOUT" or error.http_status == 504:
         return "timeout"
-    if code == "WAREHOUSE_EXECUTION_ERROR" or error.http_status == 502:
+    if code in {
+        "AGENT_LLM_ERROR",
+        "AGENT_LLM_UNAVAILABLE",
+        "AGENT_TOOL_FAILURE",
+        "AGENT_RUN_FAILED",
+        "AGENT_RUN_CANCELLED",
+    }:
+        return "db_error"
+    if error.http_status == "WAREHOUSE_EXECUTION_ERROR" or error.http_status == 502:
         return "db_error"
     if error.http_status in {401, 403, 501} or code in {
         "TENANT_FORBIDDEN",
@@ -397,6 +405,9 @@ def _audit_status_for_error(error: AgentToolErrorPayload) -> AuditStatus:
         "AST_SECURITY_VIOLATION",
         "WAREHOUSE_READONLY_VIOLATION",
         "FEATURE_NOT_AVAILABLE",
+        "AGENT_NOT_CONFIGURED",
+        "AGENT_ITERATION_LIMIT",
+        "AGENT_TOOL_RETRY_LIMIT",
     }:
         return "blocked"
     return "validation_error"

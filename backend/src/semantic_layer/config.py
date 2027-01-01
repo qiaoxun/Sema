@@ -89,6 +89,23 @@ class Settings(BaseSettings):
     search_w_vec: float = Field(default=0.6, ge=0.0, le=1.0)
     search_w_bm25: float = Field(default=0.4, ge=0.0, le=1.0)
 
+    # Built-in Agent: NL question -> bounded LLM tool loop -> answer.
+    # The feature stays dark (AGENT_NOT_CONFIGURED) until llm_base_url and llm_model are set.
+    llm_base_url: str | None = None
+    llm_model: str | None = None
+    llm_api_key: SecretStr | None = None
+    llm_timeout_ms: int = Field(default=20_000, ge=100)
+    llm_max_tokens: int = Field(default=2048, ge=1, le=32_768)
+    llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    llm_circuit_fail_threshold: int = Field(default=5, ge=1)
+    llm_circuit_reset_sec: int = Field(default=30, ge=5)
+    agent_max_turns: int = Field(default=10, ge=1, le=50)
+    agent_max_retries_per_tool: int = Field(default=2, ge=0, le=10)
+    agent_deadline_sec: float = Field(default=60.0, gt=0, le=600)
+    agent_rate_limit_max_runs: int = Field(default=10, ge=1)
+    agent_rate_limit_window_sec: int = Field(default=60, ge=1)
+    agent_tool_result_row_cap: int = Field(default=50, ge=1, le=500)
+
     # Authentication
     jwt_secret: SecretStr | None = None
     jwt_public_key: str | None = None
@@ -163,6 +180,29 @@ class Settings(BaseSettings):
         else:
             raw = str(value)
         return value if raw.strip() else None
+
+    @field_validator("llm_base_url", "llm_model", "llm_api_key", mode="before")
+    @classmethod
+    def normalize_llm_optional(cls, value: Any) -> Any:
+        """Treat blank LLM settings as unset so the agent stays dark until configured."""
+        if value is None:
+            return None
+        if isinstance(value, SecretStr):
+            return value if value.get_secret_value().strip() else None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @model_validator(mode="after")
+    def validate_llm_configuration(self) -> Self:
+        base_url = self.llm_base_url
+        model = self.llm_model
+        if (base_url is None) != (model is None):
+            raise ValueError("configure both llm_base_url and llm_model, or neither")
+        if base_url is not None and not base_url.lower().startswith(("http://", "https://")):
+            raise ValueError("llm_base_url must start with http:// or https://")
+        return self
 
     @model_validator(mode="after")
     def validate_bootstrap_admin(self) -> Self:

@@ -22,6 +22,7 @@ import {
 } from '../components/playground/DslBuilderPanel';
 import { QueryResultPanel } from '../components/playground/QueryResultPanel';
 import { ExploratoryDslBuilderPanel } from '../components/playground/ExploratoryDslBuilderPanel';
+import { AgentAskPanel } from '../components/playground/AgentAskPanel';
 import {
   useExecuteExploratoryQueryMutation,
   useExecuteSemanticQueryMutation,
@@ -154,7 +155,7 @@ export function PlaygroundPage() {
     dry_run: false,
   });
   const [dslEditorMode, setDslEditorMode] = useState<DslEditorMode>('visual');
-  const [queryMode, setQueryMode] = useState<'governed' | 'exploratory'>('governed');
+  const [queryMode, setQueryMode] = useState<'governed' | 'exploratory' | 'ask'>('governed');
   const [exploratoryDsl, setExploratoryDsl] = useState<ExploratoryQueryDSL>({
     domain: '', root_entity: '',
     purpose: { user_question: '', reason: '', considered_metrics: [] },
@@ -1269,7 +1270,7 @@ export function PlaygroundPage() {
         {/* Right Column: Step 4 DSL Builder & Result Panel */}
         <div className="min-w-0 xl:col-span-7 space-y-5">
           <div role="group" aria-label={t('playground.queryMode')} className="inline-flex max-w-full rounded-md border border-[var(--sl-border-strong)] bg-[var(--sl-bg)] p-0.5">
-            {(['governed', 'exploratory'] as const).map((mode) => (
+            {(['governed', 'exploratory', 'ask'] as const).map((mode) => (
               <button
                 key={mode}
                 type="button"
@@ -1280,10 +1281,15 @@ export function PlaygroundPage() {
                   ? 'bg-[var(--sl-surface)] text-[var(--sl-accent)] shadow-xs'
                   : 'text-[var(--sl-ink-muted)] hover:text-[var(--sl-ink)]'}`}
               >
-                {t(mode === 'governed' ? 'playground.governedMode' : 'playground.exploratoryMode')}
+                {t(mode === 'governed'
+                  ? 'playground.governedMode'
+                  : mode === 'exploratory'
+                    ? 'playground.exploratoryMode'
+                    : 'playground.askMode')}
               </button>
             ))}
           </div>
+          {queryMode === 'ask' && <AgentAskPanel />}
           {queryMode === 'governed' ? <>
             <DslBuilderPanel
               dsl={dsl}

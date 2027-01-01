@@ -69,6 +69,20 @@ AUDIT_DROPPED_TOTAL = Counter(
     "Total dropped audit events due to queue overflow or shutdown",
     ["reason"],
 )
+AGENT_RUNS_TOTAL = Counter(
+    "sl_agent_runs_total",
+    "Built-in agent runs by terminal outcome (rejected = failed pre-flight)",
+    ["outcome"],
+)
+AGENT_LLM_TOKENS_TOTAL = Counter(
+    "sl_agent_llm_tokens_total",
+    "LLM tokens consumed by built-in agent runs",
+    ["type"],
+)
+AGENT_RUN_DURATION_SECONDS = Histogram(
+    "sl_agent_run_duration_seconds",
+    "End-to-end built-in agent run duration",
+)
 
 _GUARDRAIL_ERROR_RULES: dict[str, str] = {
     "RLS_CONTEXT_MISSING": "rls",
@@ -80,6 +94,8 @@ _GUARDRAIL_ERROR_RULES: dict[str, str] = {
     "PARTITION_RANGE_EXCEEDED": "partition",
     "MISSING_PARTITION_FILTER": "partition",
     "QUERY_TIMEOUT": "timeout",
+    "AGENT_ITERATION_LIMIT": "agent",
+    "AGENT_TOOL_RETRY_LIMIT": "agent",
 }
 
 _SAFE_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -329,6 +345,9 @@ def metrics_response() -> Response:
 
 
 __all__ = [
+    "AGENT_LLM_TOKENS_TOTAL",
+    "AGENT_RUNS_TOTAL",
+    "AGENT_RUN_DURATION_SECONDS",
     "AUDIT_DROPPED_TOTAL",
     "COMPILE_DURATION_SECONDS",
     "EXPLORATORY_QUERY_ATTEMPTS_TOTAL",

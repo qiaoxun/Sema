@@ -37,6 +37,7 @@ interface SecretDraftState {
 
 const CATEGORY_TABS: { id: SettingsTab; labelKey: TranslationKey }[] = [
   { id: 'retrieval', labelKey: 'settings.tabRetrieval' },
+  { id: 'agent', labelKey: 'settings.tabAgent' },
   { id: 'auth', labelKey: 'settings.tabAuth' },
   { id: 'pools', labelKey: 'settings.tabPools' },
   { id: 'observability', labelKey: 'settings.tabObservability' },
@@ -47,6 +48,7 @@ const CATEGORY_TABS: { id: SettingsTab; labelKey: TranslationKey }[] = [
 
 const CATEGORY_LABEL_MAP: Record<SystemSettingsCategory, TranslationKey> = {
   retrieval: 'settings.tabRetrieval',
+  agent: 'settings.tabAgent',
   auth: 'settings.tabAuth',
   pools: 'settings.tabPools',
   observability: 'settings.tabObservability',

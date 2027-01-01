@@ -56,11 +56,12 @@ flowchart LR
 - **Hybrid Semantic Asset Retrieval:** Combines `pgvector` HNSW vector similarity with `jieba`-tokenized PostgreSQL `tsvector` BM25 via Reciprocal Rank Fusion (RRF), backed by a pluggable OpenAI-compatible embedding client with timeout, circuit breaker, and LRU caching. Includes two-tier `lookup_dimension_values` resolution with RLS enforcement.
 - **Dual-Protocol Agent Tooling:** Full parity between the Streamable HTTP MCP endpoint (`/mcp`), the `semantic-layer-mcp` stdio server (`proxy` or `local` mode), and OpenAPI REST routes (`/api/v1/agent/tools/*`).
   - Exploratory aggregation is a separately authorized, opt-in tool. It accepts only published-model fields and server-derived capabilities, enforces RLS, mandatory filters, partition and execution limits, and labels every dry-run or result **UNVERIFIED**. It never substitutes for a governed metric.
+- **Built-in Agent (`POST /api/v1/agent/ask`):** An optional LLM-backed orchestrator that answers a natural-language question by driving the six tools above in-process through the PRD workflow (search → details → lookup → execute → lineage). It uses OpenAI-compatible native tool calling, runs a bounded loop (one tool call per LLM turn; hot-configurable turn, per-tool retry, and wall-clock caps), and can force every execution call to `dry_run`. Every tool call executes **as the caller** through `AgentToolService`, so RLS, CLS, partition, read-only, timeout, and audit guardrails apply unchanged; the model only ever sees results already redacted for that caller (and at most `SL_AGENT_TOOL_RESULT_ROW_CAP` rows). The feature ships dark until `SL_LLM_BASE_URL` and `SL_LLM_MODEL` are set. The Playground's **Ask the Agent** mode streams the run live over SSE.
 - **Web Management Console (`frontend/`):** React 19 + TypeScript + Vite + Tailwind CSS v4 SPA featuring:
   - Overview dashboard
   - Data Sources management & physical schema snapshot explorer
   - Visual & YAML-first Modeling Studio (CodeMirror + React Flow relationship graph, scaffolding from crawled tables, static validation & publish)
-  - Agent Tool Playground / DSL builder
+  - Agent Tool Playground / DSL builder (governed metrics, exploratory aggregation, and the natural-language **Ask the Agent** mode)
   - Query Audit Logs
   - Local User Management (RBAC, forced password change, session revocation, admin audit export)
   - Revocable Agent-Scoped MCP Token management
@@ -83,6 +84,7 @@ flowchart LR
 │   ├── pyproject.toml            # Dependencies, pytest/ruff config, console scripts
 │   ├── src/semantic_layer/
 │   │   ├── api/                  # FastAPI routers (auth, agent, admin, health) & MCP HTTP server
+│   │   ├── agent/                # Built-in agent: LLM chat client, compact tool schemas, bounded runner
 │   │   ├── auth/                 # JWT/HMAC verification, local passwords, AES-256-GCM crypto
 │   │   ├── cli/                  # semanticctl Typer CLI
 │   │   ├── compiler/             # Join planner, CTE builder, RLS, partition, time, AST guard, dialects
@@ -188,13 +190,34 @@ All six PRD tools are exposed with identical contracts via Streamable HTTP MCP (
 | `lookup_dimension_values` | Resolve spoken aliases to physical warehouse values (two-tier with RLS) |
 | `execute_semantic_query` | Compile and execute a deterministic `SemanticQueryDSL` query (supports `dry_run: true`) |
 | `execute_exploratory_query` | Run an explicitly authorized, published-model aggregation; all results are returned as `UNVERIFIED` and support `dry_run: true` |
-| `explain_query_lineage` | Reserved P1 endpoint; returns `501 FEATURE_NOT_AVAILABLE` in V1.0 (use `lineage_summary` from `execute_semantic_query`) |
+| `explain_query_lineage` | Physical tables, metric formulas, applied filters, and redacted SQL for a past `query_id`, read from the query audit store (tenant-scoped) |
 
 ### Exploratory-query governance
 
 Exploration is denied by default. An administrator must configure `SL_EXPLORATORY_QUERY_ROLES` and publish a domain with `exploratory_queries.enabled: true`, matching `allowed_roles`, enabled entities, and individually enabled measures (`allow_exploratory: true`). Discovery returns only the authorized capability metadata. Hidden and sensitive fields are excluded from both discovery and execution.
 
 The service validates the root entity, aggregation functions, dimensions, filters, joins, and limits against that published server model. It injects entity RLS and mandatory filters, applies the usual partition, read-only, timeout, cancellation, and `limit + 1` truncation protections to dry runs and executions, and writes one sanitized audit event per attempt. Treat the response as an ad hoc calculation, not a certified metric.
+
+### Built-in Agent (`POST /api/v1/agent/ask`)
+
+The agent turns one natural-language question into a governed answer. It is open to any authenticated caller, costs real LLM tokens, and is therefore rate-limited per `{tenant_id}:{user_id}` (`RATE_LIMITED` 429 with `Retry-After` before any LLM call).
+
+```json
+{ "question": "Monthly valid GMV in East China this year, by customer industry", "domain": "sales", "dry_run": false }
+```
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `SL_LLM_BASE_URL` / `SL_LLM_MODEL` | unset | OpenAI-compatible `/chat/completions` endpoint and model (must support tool calling). Both or neither; unset keeps the feature dark (`AGENT_NOT_CONFIGURED` 503). |
+| `SL_LLM_API_KEY` | unset | Optional Bearer key (encrypted at rest, write-only in System Settings). |
+| `SL_LLM_TIMEOUT_MS` / `SL_LLM_MAX_TOKENS` / `SL_LLM_TEMPERATURE` | `20000` / `2048` / `0.0` | Per-turn completion controls; the timeout is clamped to the remaining run deadline. |
+| `SL_AGENT_MAX_TURNS` | `10` | LLM turns per run (one tool call each). Exhaustion ends the run with `AGENT_ITERATION_LIMIT` and the partial trace. |
+| `SL_AGENT_MAX_RETRIES_PER_TOOL` | `2` | Consecutive failures of the same tool before `AGENT_TOOL_RETRY_LIMIT`. |
+| `SL_AGENT_DEADLINE_SEC` | `60` | Wall-clock budget; breach yields `AGENT_DEADLINE_EXCEEDED`. |
+| `SL_AGENT_RATE_LIMIT_MAX_RUNS` / `SL_AGENT_RATE_LIMIT_WINDOW_SEC` | `10` / `60` | Per-caller run bucket (in-memory, per pod). |
+| `SL_AGENT_TOOL_RESULT_ROW_CAP` | `50` | Rows of a tool result shown to the model; clients always receive the full result. |
+
+All of these are **hot** settings (System Settings → *Built-in Agent & LLM*, synced across pods). The response is content-negotiated: send `Accept: text/event-stream` to receive `run_started`, `tool_call`, `tool_result`, `answer`, and `run_finished` events live (emitted with `X-Accel-Buffering: no`), or omit it to get one JSON `AgentRunResult`. Once a run has started every outcome is HTTP 200 with a terminal `run_finished` whose `status` is `completed`, `iteration_limit`, `deadline_exceeded`, or `failed`; `governance_status` (`verified` / `unverified` / `mixed` / `none`) is server-derived from which execution tools succeeded and tells the UI when to show the **UNVERIFIED** banner. Each run writes one `agent_run` audit event (question, per-call metadata, token usage, linked `query_id`s) alongside the individual tool-call audit rows that share its `trace_id`.
 
 ### Stdio MCP Server (`semantic-layer-mcp`)
 
@@ -211,7 +234,7 @@ For production agents connecting over HTTP, generate a revocable agent-scoped MC
 
 - **Health & Observability:** `GET /healthz`, `GET /readyz`, `GET /metrics`
 - **Auth (`/api/v1/auth`):** `GET /me`, `POST /login`, `POST /change-password`
-- **Agent Tools (`/api/v1/agent`):** `GET /ping`, `POST /tools/search_semantic_assets`, `POST /tools/get_model_details`, `POST /tools/lookup_dimension_values`, `POST /tools/execute_semantic_query`, `POST /tools/execute_exploratory_query`, `POST /tools/explain_query_lineage`
+- **Agent Tools (`/api/v1/agent`):** `GET /ping`, `POST /tools/search_semantic_assets`, `POST /tools/get_model_details`, `POST /tools/lookup_dimension_values`, `POST /tools/execute_semantic_query`, `POST /tools/execute_exploratory_query`, `POST /tools/explain_query_lineage`, `POST /ask` (built-in agent; SSE or JSON)
 - **Admin (`/api/v1/admin`):**
   - DataSources: `GET/POST /datasources`, `PUT/DELETE /datasources/{id}`, `POST /datasources/{id}/test`, `POST /datasources/{id}/crawl`, `GET /datasources/{id}/snapshots`
   - Models: `GET /models`, `GET /models/{domain}/versions`, `POST /models/{domain}/validate`, `POST|PUT /models/{domain}/publish`, `GET /models/{domain}/export`
@@ -335,6 +358,8 @@ All backend configuration is loaded from `SL_*` environment variables (or `.env`
 | `SL_CORS_ALLOWED_ORIGINS` | No | `localhost:5173, 127.0.0.1:5173, localhost:3000` | Allowed CORS origins |
 | `SL_EMBED_BASE_URL` / `SL_EMBED_MODEL` / `SL_EMBED_API_KEY` | No | `http://localhost:8080/v1` / `BAAI/bge-m3` | OpenAI-compatible embedding service for hybrid search |
 | `SL_SEARCH_W_VEC` / `SL_SEARCH_W_BM25` | No | `0.6` / `0.4` | RRF weights for vector and BM25 search |
+| `SL_LLM_BASE_URL` / `SL_LLM_MODEL` / `SL_LLM_API_KEY` | No | — | Built-in agent LLM (OpenAI-compatible, tool calling); unset keeps the agent dark |
+| `SL_AGENT_*` | No | see above | Agent loop caps, deadline, per-caller rate limit, and model-facing row cap |
 | `SL_MCP_STATELESS_HTTP` | No | `true` | Streamable HTTP MCP stateless mode |
 | `SL_MCP_ALLOWED_HOSTS` / `SL_MCP_ALLOWED_ORIGINS` | No | loopback hosts | MCP transport security allowlists |
 | `SL_OTEL_EXPORTER_OTLP_ENDPOINT` | No | — | Optional OTLP trace exporter endpoint |

@@ -458,6 +458,7 @@ export interface ReadyzResponse {
 
 export type SystemSettingsCategory =
   | 'retrieval'
+  | 'agent'
   | 'auth'
   | 'pools'
   | 'observability'
@@ -614,7 +615,7 @@ export function subscribeUnauthorized(listener: () => void): () => void {
   };
 }
 
-function notifyUnauthorized(): void {
+export function notifyUnauthorized(): void {
   for (const listener of unauthorizedListeners) {
     listener();
   }
@@ -655,7 +656,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function normalizeApiError(
+export function normalizeApiError(
   status: number,
   statusText: string,
   payload: unknown,

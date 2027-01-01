@@ -13,6 +13,7 @@ from typing import Any, Literal
 import psycopg
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from semantic_layer.agent.llm_client import LLMClient
 from semantic_layer.auth.context import CallerContext
 from semantic_layer.auth.crypto import CredentialCipher, SecretDecryptionError
 from semantic_layer.config import Settings
@@ -26,6 +27,7 @@ from semantic_layer.storage.db import MetadataDB
 
 SettingCategory = Literal[
     "retrieval",
+    "agent",
     "auth",
     "pools",
     "observability",
@@ -185,6 +187,124 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         "Hybrid search Reciprocal Rank Fusion weight for lexical BM25 + trigram matches.",
         min_value=0.0,
         max_value=1.0,
+    ),
+    # Built-in Agent (hot) — dark until llm_base_url and llm_model are both set
+    _spec(
+        "llm_base_url",
+        "agent",
+        "nullable_string",
+        "hot",
+        "OpenAI-compatible chat API base URL; leave unset to keep the built-in agent disabled.",
+    ),
+    _spec(
+        "llm_model",
+        "agent",
+        "nullable_string",
+        "hot",
+        "Chat model identifier sent in /chat/completions requests (must support tool calling).",
+    ),
+    _spec(
+        "llm_api_key",
+        "agent",
+        "secret",
+        "hot",
+        "Optional Bearer API key for the chat LLM service (encrypted at rest, write-only).",
+        secret=True,
+        editable=True,
+    ),
+    _spec(
+        "llm_timeout_ms",
+        "agent",
+        "int",
+        "hot",
+        "HTTP request timeout in milliseconds for each LLM completion.",
+        min_value=100,
+    ),
+    _spec(
+        "llm_max_tokens",
+        "agent",
+        "int",
+        "hot",
+        "Maximum completion tokens per LLM turn.",
+        min_value=1,
+        max_value=32768,
+    ),
+    _spec(
+        "llm_temperature",
+        "agent",
+        "float",
+        "hot",
+        "Sampling temperature for LLM completions.",
+        min_value=0.0,
+        max_value=2.0,
+    ),
+    _spec(
+        "llm_circuit_fail_threshold",
+        "agent",
+        "int",
+        "hot",
+        "Consecutive LLM failures before opening the circuit breaker.",
+        min_value=1,
+    ),
+    _spec(
+        "llm_circuit_reset_sec",
+        "agent",
+        "int",
+        "hot",
+        "Cooldown seconds before probing an open LLM circuit breaker.",
+        min_value=5,
+    ),
+    _spec(
+        "agent_max_turns",
+        "agent",
+        "int",
+        "hot",
+        "Maximum LLM turns (one tool call each) per agent run.",
+        min_value=1,
+        max_value=50,
+    ),
+    _spec(
+        "agent_max_retries_per_tool",
+        "agent",
+        "int",
+        "hot",
+        "Maximum consecutive retries of the same failing tool before the run stops.",
+        min_value=0,
+        max_value=10,
+    ),
+    _spec(
+        "agent_deadline_sec",
+        "agent",
+        "float",
+        "hot",
+        "Wall-clock deadline in seconds for one agent run.",
+        min_value=0.1,
+        max_value=600.0,
+    ),
+    _spec(
+        "agent_rate_limit_max_runs",
+        "agent",
+        "int",
+        "hot",
+        "Agent runs allowed per caller within the rate-limit window.",
+        min_value=1,
+    ),
+    _spec(
+        "agent_rate_limit_window_sec",
+        "agent",
+        "int",
+        "hot",
+        "Rate-limit window in seconds for agent runs per caller.",
+        min_value=1,
+    ),
+    _spec(
+        "agent_tool_result_row_cap",
+        "agent",
+        "int",
+        "hot",
+        "Maximum rows of a tool result fed back to the LLM (clients always receive the full result).",
+        min_value=1,
+        max_value=500,
     ),
     # Auth & RBAC (hot)
     _spec(
@@ -817,6 +937,8 @@ def _validate_candidate_settings(
             error_code="INVALID_POOL_BOUNDS",
         )
     _validate_http_url("embed_base_url", candidate.embed_base_url)
+    if candidate.llm_base_url is not None:
+        _validate_http_url("llm_base_url", candidate.llm_base_url)
     if candidate.otel_exporter_otlp_endpoint is not None:
         _validate_http_url(
             "otel_exporter_otlp_endpoint", candidate.otel_exporter_otlp_endpoint
@@ -945,6 +1067,18 @@ def apply_runtime_settings(app_state: Any, updated_settings: Settings) -> None:
         admin_audit_store, "update_retention_days"
     ):
         admin_audit_store.update_retention_days(updated_settings.admin_audit_retention_days)
+
+    agent_runner = getattr(app_state, "agent_runner", None)
+    if agent_runner is not None and hasattr(agent_runner, "update_runtime_config"):
+        agent_runner.update_runtime_config(
+            llm_client=LLMClient.from_settings(updated_settings),
+            max_turns=updated_settings.agent_max_turns,
+            max_retries_per_tool=updated_settings.agent_max_retries_per_tool,
+            deadline_sec=updated_settings.agent_deadline_sec,
+            tool_result_row_cap=updated_settings.agent_tool_result_row_cap,
+            rate_limit_max_runs=updated_settings.agent_rate_limit_max_runs,
+            rate_limit_window_sec=updated_settings.agent_rate_limit_window_sec,
+        )
 
 
 class SystemSettingsStore:

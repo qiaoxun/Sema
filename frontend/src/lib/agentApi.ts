@@ -1,6 +1,10 @@
 import { useMutation, type UseMutationOptions } from '@tanstack/react-query';
 import {
   apiFetch,
+  getStoredToken,
+  normalizeApiError,
+  notifyUnauthorized,
+  setLastTraceId,
   type ExecuteExploratoryQueryResponse,
   type ExecuteSemanticQueryResponse,
   type GetModelDetailsResponse,
@@ -354,4 +358,210 @@ export function useExecuteExploratoryQueryMutation(
   options?: UseMutationOptions<ExecuteExploratoryQueryResponse, Error, ExploratoryQueryDSL>,
 ) {
   return useMutation({ ...options, mutationFn: executeExploratoryQuery });
+}
+
+// ---------------------------------------------------------------------------
+// Built-in agent: natural-language question -> bounded tool loop -> answer
+// ---------------------------------------------------------------------------
+
+export type AgentRunStatus = 'completed' | 'iteration_limit' | 'deadline_exceeded' | 'failed';
+export type AgentToolOutcome = 'success' | 'error';
+export type GovernanceStatus = 'verified' | 'unverified' | 'mixed' | 'none';
+
+export interface AskRequest {
+  question: string;
+  dry_run?: boolean;
+  domain?: string | null;
+}
+
+export interface AgentToolError {
+  error_code: string;
+  http_status: number;
+  retryable_by_agent: boolean;
+  message: string;
+  details: Record<string, unknown>;
+  suggested_fix: string;
+  trace_id: string;
+}
+
+export interface ToolCallSummary {
+  turn: number;
+  tool: string;
+  status: AgentToolOutcome;
+  error_code: string | null;
+  duration_ms: number;
+  query_id: string | null;
+}
+
+export interface AgentLlmUsage {
+  model: string | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  llm_calls: number;
+  llm_ms: number;
+}
+
+export interface AgentRunStartedEvent {
+  event: 'run_started';
+  run_id: string;
+  trace_id: string;
+  dry_run: boolean;
+  model: string;
+}
+
+export interface AgentToolCallEvent {
+  event: 'tool_call';
+  turn: number;
+  call_id: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface AgentToolResultEvent {
+  event: 'tool_result';
+  turn: number;
+  call_id: string;
+  tool: string;
+  status: AgentToolOutcome;
+  duration_ms: number;
+  error_code: string | null;
+  result: Record<string, unknown> | null;
+  llm_rows_shown: number | null;
+}
+
+export interface AgentAnswerEvent {
+  event: 'answer';
+  text: string;
+  governance_status: GovernanceStatus;
+  query_ids: string[];
+}
+
+export interface AgentRunFinishedEvent {
+  event: 'run_finished';
+  run_id: string;
+  trace_id: string;
+  status: AgentRunStatus;
+  dry_run: boolean;
+  turns: number;
+  tool_calls: ToolCallSummary[];
+  answer: string | null;
+  governance_status: GovernanceStatus;
+  query_ids: string[];
+  usage: AgentLlmUsage;
+  duration_ms: number;
+  error: AgentToolError | null;
+}
+
+export type AgentRunEvent =
+  | AgentRunStartedEvent
+  | AgentToolCallEvent
+  | AgentToolResultEvent
+  | AgentAnswerEvent
+  | AgentRunFinishedEvent;
+
+export interface AgentRunResult {
+  events: AgentRunEvent[];
+  finished: AgentRunFinishedEvent;
+}
+
+function isAgentRunEvent(value: unknown): value is AgentRunEvent {
+  return typeof value === 'object' && value !== null && typeof (value as AgentRunEvent).event === 'string';
+}
+
+function parseSseDataLines(buffer: string): { events: AgentRunEvent[]; rest: string } {
+  const events: AgentRunEvent[] = [];
+  let rest = buffer;
+  let boundary = rest.indexOf('\n\n');
+  while (boundary !== -1) {
+    const frame = rest.slice(0, boundary);
+    rest = rest.slice(boundary + 2);
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('data:')) {
+        const payload = line.slice(5).trim();
+        if (payload) {
+          try {
+            const parsed: unknown = JSON.parse(payload);
+            if (isAgentRunEvent(parsed)) events.push(parsed);
+          } catch {
+            // ignore malformed frames; the terminal run_finished event still ends the stream
+          }
+        }
+      }
+    }
+    boundary = rest.indexOf('\n\n');
+  }
+  return { events, rest };
+}
+
+/**
+ * POST /api/v1/agent/ask with SSE. Emits every run event as it arrives and resolves with the
+ * terminal `run_finished` event. Pre-flight failures (validation, not configured, rate limit)
+ * reject with an ApiError built by the same normalizer apiFetch uses.
+ */
+export async function streamAgentAsk(
+  request: AskRequest,
+  onEvent: (event: AgentRunEvent) => void,
+  signal?: AbortSignal,
+): Promise<AgentRunFinishedEvent> {
+  const headers = new Headers({
+    'Accept': 'text/event-stream',
+    'Content-Type': 'application/json',
+  });
+  const token = getStoredToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
+  const response = await fetch('/api/v1/agent/ask', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(request),
+    signal,
+  });
+
+  const headerTraceId = response.headers.get('X-Trace-Id');
+  if (headerTraceId) setLastTraceId(headerTraceId);
+
+  if (!response.ok) {
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (response.status === 401) notifyUnauthorized();
+    throw normalizeApiError(response.status, response.statusText, payload, headerTraceId);
+  }
+
+  const contentType = response.headers.get('Content-Type') ?? '';
+  if (!contentType.includes('text/event-stream') || !response.body) {
+    // Server fell back to a single JSON run object.
+    const body = (await response.json()) as AgentRunResult;
+    for (const event of body.events ?? []) onEvent(event);
+    return body.finished;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finished: AgentRunFinishedEvent | null = null;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parsed = parseSseDataLines(buffer);
+    buffer = parsed.rest;
+    for (const event of parsed.events) {
+      if (event.event === 'run_finished') finished = event;
+      onEvent(event);
+    }
+  }
+  buffer += decoder.decode();
+  for (const event of parseSseDataLines(buffer).events) {
+    if (event.event === 'run_finished') finished = event;
+    onEvent(event);
+  }
+  if (!finished) {
+    throw new Error('Agent stream ended without a run_finished event');
+  }
+  return finished;
 }

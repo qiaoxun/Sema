@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
+from semantic_layer.agent.models import AgentRunEvent, AgentRunResult, RunFinishedEvent
 from semantic_layer.api.mcp_server import redact_sql_response
 from semantic_layer.auth.context import CallerContext, require_caller_context
 from semantic_layer.domain.dsl_schema import SemanticQueryDSL
@@ -197,4 +198,70 @@ async def explain_query_lineage(
         response,
         caller,
         lambda svc: svc.explain_query_lineage(payload, caller),
+    )
+
+
+def _sse_frame(event: BaseModel) -> str:
+    """Serialize one run event as a single SSE message (blank-line delimited)."""
+    return f"data: {event.model_dump_json()}\n\n"
+
+
+@router.post(
+    "/ask",
+    response_model=AgentRunResult,
+    responses={200: {"content": {"text/event-stream": {}}}},
+)
+async def ask_agent(
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+) -> Response:
+    """Answer a natural-language question through the built-in agent tool loop.
+
+    Sends ``Accept: text/event-stream`` to receive run events live; otherwise the complete
+    ``AgentRunResult`` is returned as JSON once the run finishes. Pre-flight failures
+    (validation, agent not configured, rate limit) are returned as self-healing HTTP errors.
+    """
+    runner = getattr(request.app.state, "agent_runner", None)
+    if runner is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Agent runner is not configured",
+        )
+    try:
+        raw_body: Any = await request.json()
+    except ValueError:
+        raw_body = None
+    try:
+        prepared = await runner.prepare(raw_body, caller)
+    except AgentServiceError as exc:
+        return _error_response(exc, caller)
+
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "X-Trace-Id": caller.trace_id,
+    }
+    if "text/event-stream" in request.headers.get("accept", "").lower():
+
+        async def stream() -> AsyncIterator[str]:
+            async for event in runner.run(prepared):
+                yield _sse_frame(event)
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers=headers,
+        )
+
+    events: list[AgentRunEvent] = []
+    finished: RunFinishedEvent | None = None
+    async for event in runner.run(prepared):
+        events.append(event)
+        if isinstance(event, RunFinishedEvent):
+            finished = event
+    assert finished is not None  # runner.run always terminates with RunFinishedEvent
+    payload = AgentRunResult(events=events, finished=finished).model_dump(mode="json")
+    return JSONResponse(
+        content=redact_sql_response(payload, can_view_compiled_sql=caller.can_view_compiled_sql),
+        headers={"X-Trace-Id": caller.trace_id},
     )
