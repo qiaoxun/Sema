@@ -391,14 +391,16 @@ def _audit_status_for_error(error: AgentToolErrorPayload) -> AuditStatus:
         "AGENT_LLM_ERROR",
         "AGENT_LLM_UNAVAILABLE",
         "AGENT_TOOL_FAILURE",
+        "AGENT_CONVERSATION_UNAVAILABLE",
         "AGENT_RUN_FAILED",
         "AGENT_RUN_CANCELLED",
     }:
         return "db_error"
     if error.http_status == "WAREHOUSE_EXECUTION_ERROR" or error.http_status == 502:
         return "db_error"
-    if error.http_status in {401, 403, 501} or code in {
+    if error.http_status in {401, 403, 404, 501} or code in {
         "TENANT_FORBIDDEN",
+        "CONVERSATION_NOT_FOUND",
         "RLS_CONTEXT_MISSING",
         "RLS_CONTEXT_INVALID",
         "RLS_POLICY_MISCONFIGURED",

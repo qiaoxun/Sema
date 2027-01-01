@@ -3,14 +3,24 @@ from __future__ import annotations
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Annotated, Any
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
-from semantic_layer.agent.models import AgentRunEvent, AgentRunResult, RunFinishedEvent
+from semantic_layer.agent.models import (
+    AgentConversationDetail,
+    AgentConversationPage,
+    AgentConversationPublic,
+    AgentRunEvent,
+    AgentRunResult,
+    CreateConversationRequest,
+    RunFinishedEvent,
+)
 from semantic_layer.api.mcp_server import redact_sql_response
 from semantic_layer.auth.context import CallerContext, require_caller_context
+from semantic_layer.config import DEFAULT_AGENT_CONVERSATION_MAX_PER_USER
 from semantic_layer.domain.dsl_schema import SemanticQueryDSL
 from semantic_layer.retrieval.models import (
     ExecuteExploratoryQueryResponse,
@@ -25,6 +35,7 @@ from semantic_layer.retrieval.models import (
     SearchAssetsResponse,
 )
 from semantic_layer.service.agent_service import AgentServiceError, AgentToolService
+from semantic_layer.storage.agent_conversations import AgentConversationStore
 
 router = APIRouter(prefix="/api/v1/agent", tags=["agent"])
 
@@ -204,6 +215,180 @@ async def explain_query_lineage(
 def _sse_frame(event: BaseModel) -> str:
     """Serialize one run event as a single SSE message (blank-line delimited)."""
     return f"data: {event.model_dump_json()}\n\n"
+
+
+def _get_conversation_store(request: Request) -> AgentConversationStore:
+    store = getattr(request.app.state, "agent_conversation_store", None)
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Conversation storage is not configured",
+        )
+    return store
+
+
+def _max_conversations_per_user(request: Request) -> int:
+    """Read the cap from the live settings object so hot changes apply without a rebuild."""
+    settings = getattr(request.app.state, "settings", None)
+    return getattr(settings, "agent_conversation_max_per_user", DEFAULT_AGENT_CONVERSATION_MAX_PER_USER)
+
+
+def _conversation_error(
+    *,
+    error_code: str,
+    http_status: int,
+    message: str,
+    caller: CallerContext,
+    details: dict[str, Any] | None = None,
+    suggested_fix: str = "",
+) -> AgentServiceError:
+    return AgentServiceError.sanitized(
+        error_code=error_code,
+        http_status=http_status,
+        retryable_by_agent=http_status >= 500,
+        message=message,
+        details=details or {},
+        suggested_fix=suggested_fix,
+        trace_id=caller.trace_id,
+    )
+
+
+def _not_found(conversation_id: UUID, caller: CallerContext) -> AgentServiceError:
+    return _conversation_error(
+        error_code="CONVERSATION_NOT_FOUND",
+        http_status=404,
+        message="Conversation not found.",
+        details={"conversation_id": str(conversation_id)},
+        suggested_fix="List your conversations with GET /api/v1/agent/conversations.",
+        caller=caller,
+    )
+
+
+async def _call_store(
+    request: Request,
+    caller: CallerContext,
+    call: Callable[[AgentConversationStore], Awaitable[Any]],
+) -> Any:
+    """Run a conversation-store call; storage faults surface as a self-healing 503 envelope."""
+    store = _get_conversation_store(request)
+    try:
+        return await call(store)
+    except Exception as exc:
+        raise _conversation_error(
+            error_code="AGENT_CONVERSATION_UNAVAILABLE",
+            http_status=503,
+            message="Conversation storage is temporarily unavailable.",
+            suggested_fix="Retry the request.",
+            caller=caller,
+        ) from exc
+
+
+@router.post(
+    "/conversations",
+    response_model=AgentConversationPublic,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_conversation(
+    payload: CreateConversationRequest,
+    request: Request,
+    response: Response,
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+) -> Any:
+    """Start an empty conversation; its title derives from the first question unless one is given.
+
+    Conversations are private to the caller and capped per user (oldest are pruned on create).
+    """
+    response.headers["X-Trace-Id"] = caller.trace_id
+    try:
+        return await _call_store(
+            request,
+            caller,
+            lambda store: store.create(
+                tenant_id=caller.tenant_id,
+                user_id=caller.user_id,
+                title=payload.title,
+                max_per_user=_max_conversations_per_user(request),
+            ),
+        )
+    except AgentServiceError as exc:
+        return _error_response(exc, caller)
+
+
+@router.get("/conversations", response_model=AgentConversationPage)
+async def list_conversations(
+    request: Request,
+    response: Response,
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Any:
+    """List the caller's conversations, newest first, as summaries (turn payloads are not loaded)."""
+    response.headers["X-Trace-Id"] = caller.trace_id
+    try:
+        return await _call_store(
+            request,
+            caller,
+            lambda store: store.list_conversations(
+                tenant_id=caller.tenant_id,
+                user_id=caller.user_id,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+    except AgentServiceError as exc:
+        return _error_response(exc, caller)
+
+
+@router.get("/conversations/{conversation_id}", response_model=AgentConversationDetail)
+async def get_conversation(
+    conversation_id: UUID,
+    request: Request,
+    response: Response,
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+) -> Any:
+    """Load one of the caller's conversations with its turns; stored results are re-redacted for the caller."""
+    response.headers["X-Trace-Id"] = caller.trace_id
+    try:
+        detail = await _call_store(
+            request,
+            caller,
+            lambda store: store.get_conversation(
+                conversation_id=conversation_id,
+                tenant_id=caller.tenant_id,
+                user_id=caller.user_id,
+            ),
+        )
+    except AgentServiceError as exc:
+        return _error_response(exc, caller)
+    if detail is None:
+        return _error_response(_not_found(conversation_id, caller), caller)
+    return redact_sql_response(
+        detail.model_dump(mode="json"), can_view_compiled_sql=caller.can_view_compiled_sql
+    )
+
+
+@router.delete("/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_conversation(
+    conversation_id: UUID,
+    request: Request,
+    caller: Annotated[CallerContext, Depends(require_caller_context)],
+) -> Response:
+    """Delete one of the caller's conversations and its turns."""
+    try:
+        deleted = await _call_store(
+            request,
+            caller,
+            lambda store: store.delete_conversation(
+                conversation_id=conversation_id,
+                tenant_id=caller.tenant_id,
+                user_id=caller.user_id,
+            ),
+        )
+    except AgentServiceError as exc:
+        return _error_response(exc, caller)
+    if not deleted:
+        return _error_response(_not_found(conversation_id, caller), caller)
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"X-Trace-Id": caller.trace_id})
 
 
 @router.post(

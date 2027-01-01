@@ -3,14 +3,20 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 
 from semantic_layer.agent.llm_client import LLMError, LLMResponse, LLMTokens, ToolCall
 from semantic_layer.agent.models import (
+    AgentTurnPublic,
+    AgentTurnToolCall,
     AnswerEvent,
     AskRequest,
+    LLMUsage,
+    NewConversationTurn,
     RunFinishedEvent,
     RunStartedEvent,
     ToolCallEvent,
@@ -19,6 +25,7 @@ from semantic_layer.agent.models import (
 from semantic_layer.agent.runner import AgentRunner, PreparedRun
 from semantic_layer.agent.tools import TOOL_NAMES, cap_tool_result
 from semantic_layer.auth.context import CallerContext
+from semantic_layer.observability import AGENT_CONVERSATION_TURNS_TOTAL
 from semantic_layer.retrieval.models import (
     AgentToolErrorPayload,
     ExecuteExploratoryQueryResponse,
@@ -696,3 +703,353 @@ def test_rejects_invalid_loop_bounds() -> None:
         AgentRunner(service=None, llm_client=None, deadline_sec=0)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         AgentRunner(service=None, llm_client=None, rate_limit_window_sec=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        AgentRunner(service=None, llm_client=None, conversation_context_turns=0)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- conversations
+
+_CONVERSATION_ID = UUID("11111111-1111-4111-8111-111111111111")
+
+
+def _as_public(turn: NewConversationTurn, seq: int) -> AgentTurnPublic:
+    """What the real store returns from load_context: the turn without any stored results."""
+    return AgentTurnPublic(
+        id=uuid4(),
+        seq=seq,
+        question=turn.question,
+        dry_run=turn.dry_run,
+        domain=turn.domain,
+        run_id=turn.run_id,
+        trace_id=turn.trace_id,
+        status=turn.status,
+        answer=turn.answer,
+        governance_status=turn.governance_status,
+        query_ids=list(turn.query_ids),
+        tool_calls=[call.model_copy(update={"result": None}) for call in turn.tool_calls],
+        usage=turn.usage,
+        error=turn.error,
+        duration_ms=turn.duration_ms,
+        created_at=datetime.now(UTC),
+    )
+
+
+@dataclass
+class _FakeConversationStore:
+    """In-memory AgentConversationStore stand-in; ownership is the (tenant_id, user_id) pair."""
+
+    owner: tuple[str, str] = ("tenant-a", "user-1")
+    history: list[NewConversationTurn] = field(default_factory=list)
+    load_calls: list[dict[str, Any]] = field(default_factory=list)
+    load_error: Exception | None = None
+    append_error: Exception | None = None
+    deleted: bool = False
+
+    def _owns(self, tenant_id: str, user_id: str) -> bool:
+        return not self.deleted and (tenant_id, user_id) == self.owner
+
+    async def load_context(
+        self, *, conversation_id: UUID, tenant_id: str, user_id: str, max_turns: int
+    ) -> list[AgentTurnPublic] | None:
+        self.load_calls.append(
+            {
+                "conversation_id": conversation_id,
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "max_turns": max_turns,
+            }
+        )
+        if self.load_error is not None:
+            raise self.load_error
+        if not self._owns(tenant_id, user_id):
+            return None
+        start = max(0, len(self.history) - max_turns)
+        return [_as_public(turn, seq) for seq, turn in enumerate(self.history[start:], start=start + 1)]
+
+    async def append_turn(
+        self, *, conversation_id: UUID, tenant_id: str, user_id: str, turn: NewConversationTurn
+    ) -> int | None:
+        if self.append_error is not None:
+            raise self.append_error
+        if not self._owns(tenant_id, user_id):
+            return None
+        self.history.append(turn)
+        return len(self.history)
+
+
+def _prior_turn(
+    question: str,
+    answer: str | None = None,
+    *,
+    tool_calls: tuple[AgentTurnToolCall, ...] = (),
+    status: str = "completed",
+    error: AgentToolErrorPayload | None = None,
+) -> NewConversationTurn:
+    executed = [call.query_id for call in tool_calls if call.query_id]
+    return NewConversationTurn(
+        question=question,
+        answer=answer,
+        status=status,  # type: ignore[arg-type]
+        error=error,
+        tool_calls=list(tool_calls),
+        run_id="run_prev",
+        trace_id="tr_prev",
+        governance_status="verified" if executed else "none",
+        query_ids=executed,
+        usage=LLMUsage(),
+        duration_ms=7,
+    )
+
+
+def _executed_call(**overrides: Any) -> AgentTurnToolCall:
+    base: dict[str, Any] = {
+        "turn": 1,
+        "tool": "execute_semantic_query",
+        "status": "success",
+        "query_id": "qry_prev",
+        "arguments": {"metrics": ["gmv"], "dimensions": ["status"]},
+        "result": {"rows": [{"status": "paid", "gmv": 10}], "lineage_summary": {"compiled_sql": "SELECT secret"}},
+    }
+    base.update(overrides)
+    return AgentTurnToolCall(**base)
+
+
+def _metric(outcome: str) -> float:
+    return AGENT_CONVERSATION_TURNS_TOTAL.labels(outcome=outcome)._value.get()
+
+
+@pytest.mark.asyncio
+async def test_conversation_run_replays_prior_turns_and_persists_the_new_turn() -> None:
+    llm = _ScriptedLLM(
+        responses=[
+            _tool_response("execute_semantic_query", {"metrics": ["gmv"], "dimensions": ["region"]}, call_id="c1"),
+            _answer("GMV by region: east 10 (query qry_governed)."),
+        ]
+    )
+    store = _FakeConversationStore(
+        history=[
+            _prior_turn("GMV by status", "GMV by status: paid 10 (query qry_prev).", tool_calls=(_executed_call(),))
+        ]
+    )
+    runner, _, sink, _ = _runner(llm, conversation_store=store)
+    prepared = await runner.prepare(
+        {"question": "Now by region", "conversation_id": str(_CONVERSATION_ID)}, _caller()
+    )
+
+    events = await _collect(runner, prepared)
+
+    first_messages = llm.calls[0]["messages"]
+    assert [message["role"] for message in first_messages] == ["system", "user", "assistant", "user"]
+    assert "CONVERSATION — this run is one turn" in first_messages[0]["content"]
+    assert first_messages[1]["content"] == "GMV by status"
+    replayed = first_messages[2]["content"]
+    assert replayed.startswith("GMV by status: paid 10 (query qry_prev).")
+    assert "[Tool calls made in this turn]" in replayed
+    assert json.loads(replayed.splitlines()[-1][2:]) == {
+        "tool": "execute_semantic_query",
+        "status": "success",
+        "query_id": "qry_prev",
+        "arguments": {"metrics": ["gmv"], "dimensions": ["status"]},
+    }
+    # Stored results never reach the model.
+    assert "SELECT secret" not in replayed and "compiled_sql" not in replayed
+    assert first_messages[3]["content"] == "Now by region"
+    assert store.load_calls == [
+        {"conversation_id": _CONVERSATION_ID, "tenant_id": "tenant-a", "user_id": "user-1", "max_turns": 6}
+    ]
+
+    finished = events[-1]
+    assert isinstance(finished, RunFinishedEvent)
+    assert finished.status == "completed"
+    assert finished.conversation_id == str(_CONVERSATION_ID)
+    assert finished.conversation_seq == 2
+
+    saved = store.history[-1]
+    assert saved.question == "Now by region"
+    assert saved.status == "completed"
+    assert saved.answer == "GMV by region: east 10 (query qry_governed)."
+    assert saved.query_ids == ["qry_governed"]
+    assert saved.governance_status == "verified"
+    [call] = saved.tool_calls
+    assert call.tool == "execute_semantic_query"
+    assert call.query_id == "qry_governed"
+    assert call.arguments == {"metrics": ["gmv"], "dimensions": ["region"]}
+    # The stored result is the full redacted payload the caller saw, rows included.
+    assert call.result is not None
+    assert call.result["rows"] == [{"status": "paid", "gmv": 10}]
+    assert call.result["lineage_summary"]["compiled_sql"] == "SELECT status, SUM(amount) FROM orders GROUP BY 1"
+
+    audit = sink.events[-1]
+    assert audit.lineage_metadata["conversation_id"] == str(_CONVERSATION_ID)
+    assert audit.lineage_metadata["conversation_seq"] == 2
+    assert audit.request_payload["conversation_id"] == str(_CONVERSATION_ID)
+
+
+@pytest.mark.asyncio
+async def test_context_is_trimmed_to_the_configured_turn_count_and_hot_reloads() -> None:
+    store = _FakeConversationStore(
+        history=[_prior_turn("Q1", "A1"), _prior_turn("Q2", "A2"), _prior_turn("Q3", "A3")]
+    )
+    llm = _ScriptedLLM(responses=[_answer("A4"), _answer("A5")])
+    runner, *_ = _runner(llm, conversation_store=store, conversation_context_turns=2)
+
+    await _collect(
+        runner,
+        await runner.prepare({"question": "Q4", "conversation_id": str(_CONVERSATION_ID)}, _caller()),
+    )
+    assert [m["content"] for m in llm.calls[0]["messages"] if m["role"] == "user"] == ["Q2", "Q3", "Q4"]
+
+    runner.update_runtime_config(
+        llm_client=llm,  # type: ignore[arg-type]
+        max_turns=10,
+        max_retries_per_tool=2,
+        deadline_sec=60.0,
+        tool_result_row_cap=50,
+        rate_limit_max_runs=10,
+        rate_limit_window_sec=60,
+        conversation_context_turns=1,
+    )
+    await _collect(
+        runner,
+        await runner.prepare({"question": "Q5", "conversation_id": str(_CONVERSATION_ID)}, _caller()),
+    )
+    assert [m["content"] for m in llm.calls[1]["messages"] if m["role"] == "user"] == ["Q4", "Q5"]
+
+
+@pytest.mark.asyncio
+async def test_failed_prior_turn_is_replayed_as_a_placeholder_to_keep_alternation() -> None:
+    limit_error = AgentToolErrorPayload(
+        error_code="AGENT_ITERATION_LIMIT",
+        http_status=422,
+        retryable_by_agent=True,
+        message="limit",
+        trace_id="tr_prev",
+    )
+    store = _FakeConversationStore(history=[_prior_turn("Q1", status="iteration_limit", error=limit_error)])
+    llm = _ScriptedLLM(responses=[_answer("A2")])
+    runner, *_ = _runner(llm, conversation_store=store)
+
+    await _collect(
+        runner,
+        await runner.prepare({"question": "Q2", "conversation_id": str(_CONVERSATION_ID)}, _caller()),
+    )
+
+    messages = llm.calls[0]["messages"]
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
+    assert messages[2]["content"] == "(No answer was produced in this turn: AGENT_ITERATION_LIMIT.)"
+
+
+@pytest.mark.asyncio
+async def test_oversized_prior_arguments_are_omitted_from_context() -> None:
+    bulky = {"metrics": ["gmv"], "filters": [{"field": "status", "operator": "eq", "value": "x" * 3000}]}
+    store = _FakeConversationStore(history=[_prior_turn("Q1", "A1", tool_calls=(_executed_call(arguments=bulky),))])
+    llm = _ScriptedLLM(responses=[_answer("A2")])
+    runner, *_ = _runner(llm, conversation_store=store)
+
+    await _collect(
+        runner,
+        await runner.prepare({"question": "Q2", "conversation_id": str(_CONVERSATION_ID)}, _caller()),
+    )
+
+    replayed = llm.calls[0]["messages"][2]["content"]
+    assert '"arguments":"<omitted: ' in replayed
+    assert "xxxx" not in replayed
+
+
+@pytest.mark.asyncio
+async def test_prepare_rejects_a_conversation_the_caller_does_not_own() -> None:
+    llm = _ScriptedLLM(responses=[_answer("never reached")])
+    store = _FakeConversationStore()
+    runner, _, sink, _ = _runner(llm, conversation_store=store)
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await runner.prepare(
+            {"question": "hi", "conversation_id": str(_CONVERSATION_ID)}, _caller(user_id="someone-else")
+        )
+
+    assert excinfo.value.error.error_code == "CONVERSATION_NOT_FOUND"
+    assert excinfo.value.http_status == 404
+    assert llm.calls == []
+    assert sink.events[-1].status == "blocked"
+    assert sink.events[-1].error_code == "CONVERSATION_NOT_FOUND"
+
+    # Without a store wired, a conversation_id cannot be honored either.
+    bare, _, _, _ = _runner(_ScriptedLLM(responses=[_answer("never reached")]))
+    with pytest.raises(AgentServiceError) as bare_info:
+        await bare.prepare({"question": "hi", "conversation_id": str(_CONVERSATION_ID)}, _caller())
+    assert bare_info.value.error.error_code == "CONVERSATION_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_storage_fault_while_loading_context_rejects_before_any_llm_call() -> None:
+    llm = _ScriptedLLM(responses=[_answer("never reached")])
+    store = _FakeConversationStore(load_error=RuntimeError("db down"))
+    runner, _, sink, _ = _runner(llm, conversation_store=store)
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await runner.prepare({"question": "hi", "conversation_id": str(_CONVERSATION_ID)}, _caller())
+
+    assert excinfo.value.error.error_code == "AGENT_CONVERSATION_UNAVAILABLE"
+    assert excinfo.value.http_status == 503
+    assert excinfo.value.error.retryable_by_agent is True
+    assert llm.calls == []
+    assert sink.events[-1].status == "db_error"
+
+
+@pytest.mark.asyncio
+async def test_persist_failure_never_fails_the_run() -> None:
+    store = _FakeConversationStore(append_error=RuntimeError("disk full"))
+    llm = _ScriptedLLM(responses=[_answer("A1")])
+    runner, *_ = _runner(llm, conversation_store=store)
+    failed_before = _metric("failed")
+
+    events = await _collect(
+        runner,
+        await runner.prepare({"question": "Q1", "conversation_id": str(_CONVERSATION_ID)}, _caller()),
+    )
+
+    finished = events[-1]
+    assert isinstance(finished, RunFinishedEvent)
+    assert finished.status == "completed"
+    assert finished.answer == "A1"
+    assert finished.conversation_id == str(_CONVERSATION_ID)
+    assert finished.conversation_seq is None
+    assert store.history == []
+    assert _metric("failed") == failed_before + 1
+
+
+@pytest.mark.asyncio
+async def test_conversation_deleted_mid_run_is_reported_as_missing() -> None:
+    store = _FakeConversationStore()
+    llm = _ScriptedLLM(responses=[_answer("A1")])
+    runner, *_ = _runner(llm, conversation_store=store)
+    prepared = await runner.prepare({"question": "Q1", "conversation_id": str(_CONVERSATION_ID)}, _caller())
+    store.deleted = True  # pruned or deleted by another tab while this run was in flight
+    missing_before = _metric("missing")
+
+    events = await _collect(runner, prepared)
+
+    finished = events[-1]
+    assert isinstance(finished, RunFinishedEvent)
+    assert finished.status == "completed"
+    assert finished.conversation_id == str(_CONVERSATION_ID)
+    assert finished.conversation_seq is None
+    assert _metric("missing") == missing_before + 1
+
+
+@pytest.mark.asyncio
+async def test_one_off_run_touches_no_conversation() -> None:
+    store = _FakeConversationStore(history=[_prior_turn("old", "old answer")])
+    llm = _ScriptedLLM(responses=[_answer("A1")])
+    runner, *_ = _runner(llm, conversation_store=store)
+
+    events = await _collect(runner, await runner.prepare({"question": "Q1"}, _caller()))
+
+    finished = events[-1]
+    assert isinstance(finished, RunFinishedEvent)
+    assert finished.conversation_id is None
+    assert finished.conversation_seq is None
+    assert store.load_calls == []
+    assert [turn.question for turn in store.history] == ["old"]
+    assert "CONVERSATION —" not in llm.calls[0]["messages"][0]["content"]
+    assert [message["role"] for message in llm.calls[0]["messages"]] == ["system", "user"]

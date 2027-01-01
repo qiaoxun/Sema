@@ -1,4 +1,4 @@
-import { useMutation, type UseMutationOptions } from '@tanstack/react-query';
+import { useMutation, useQuery, type UseMutationOptions } from '@tanstack/react-query';
 import {
   apiFetch,
   getStoredToken,
@@ -372,6 +372,8 @@ export interface AskRequest {
   question: string;
   dry_run?: boolean;
   domain?: string | null;
+  /** Opts the run into a stored conversation: prior turns become context, the run is saved as a turn. */
+  conversation_id?: string | null;
 }
 
 export interface AgentToolError {
@@ -451,6 +453,9 @@ export interface AgentRunFinishedEvent {
   usage: AgentLlmUsage;
   duration_ms: number;
   error: AgentToolError | null;
+  /** Set when the run continued a stored conversation; seq is null if the turn could not be saved. */
+  conversation_id: string | null;
+  conversation_seq: number | null;
 }
 
 export type AgentRunEvent =
@@ -463,6 +468,109 @@ export type AgentRunEvent =
 export interface AgentRunResult {
   events: AgentRunEvent[];
   finished: AgentRunFinishedEvent;
+}
+
+// ---------------------------------------------------------------------------
+// Stored conversations (private to the caller, scoped server-side)
+// ---------------------------------------------------------------------------
+
+export interface AgentTurnToolCall {
+  turn: number;
+  tool: string;
+  status: AgentToolOutcome;
+  error_code: string | null;
+  duration_ms: number;
+  query_id: string | null;
+  arguments: Record<string, unknown>;
+  result: Record<string, unknown> | null;
+}
+
+export interface AgentTurn {
+  id: string;
+  seq: number;
+  question: string;
+  dry_run: boolean;
+  domain: string | null;
+  run_id: string;
+  trace_id: string;
+  status: AgentRunStatus;
+  answer: string | null;
+  governance_status: GovernanceStatus;
+  query_ids: string[];
+  tool_calls: AgentTurnToolCall[];
+  usage: AgentLlmUsage;
+  error: AgentToolError | null;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface AgentConversationSummary {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  turn_count: number;
+  last_status: AgentRunStatus | null;
+}
+
+export interface AgentConversationDetail extends AgentConversationSummary {
+  turns: AgentTurn[];
+}
+
+export interface AgentConversationPage {
+  items: AgentConversationSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export const conversationKeys = {
+  all: ['agent', 'conversations'] as const,
+  list: () => ['agent', 'conversations', 'list'] as const,
+  detail: (id: string) => ['agent', 'conversations', 'detail', id] as const,
+};
+
+export function createConversation(title?: string | null): Promise<AgentConversationSummary> {
+  return apiFetch<AgentConversationSummary>('/api/v1/agent/conversations', {
+    method: 'POST',
+    body: JSON.stringify(title && title.trim() ? { title: title.trim() } : {}),
+  });
+}
+
+export function listConversations(): Promise<AgentConversationPage> {
+  return apiFetch<AgentConversationPage>('/api/v1/agent/conversations?limit=50&offset=0');
+}
+
+export function getConversation(id: string): Promise<AgentConversationDetail> {
+  return apiFetch<AgentConversationDetail>(
+    `/api/v1/agent/conversations/${encodeURIComponent(id)}`,
+  );
+}
+
+export function deleteConversation(id: string): Promise<void> {
+  return apiFetch<void>(`/api/v1/agent/conversations/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function useConversationListQuery() {
+  return useQuery({ queryKey: conversationKeys.list(), queryFn: listConversations });
+}
+
+export function useConversationQuery(id: string | null) {
+  return useQuery({
+    queryKey: conversationKeys.detail(id ?? ''),
+    queryFn: () => getConversation(id ?? ''),
+    enabled: Boolean(id),
+  });
+}
+
+export function useCreateConversationMutation() {
+  return useMutation({ mutationFn: createConversation });
+}
+
+export function useDeleteConversationMutation() {
+  return useMutation({ mutationFn: deleteConversation });
 }
 
 function isAgentRunEvent(value: unknown): value is AgentRunEvent {

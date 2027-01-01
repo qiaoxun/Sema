@@ -306,6 +306,24 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         min_value=1,
         max_value=500,
     ),
+    _spec(
+        "agent_conversation_context_turns",
+        "agent",
+        "int",
+        "hot",
+        "Most recent stored turns replayed to the model as context when a run continues a conversation.",
+        min_value=1,
+        max_value=20,
+    ),
+    _spec(
+        "agent_conversation_max_per_user",
+        "agent",
+        "int",
+        "hot",
+        "Conversations kept per user; creating one beyond the cap deletes the oldest (turns included).",
+        min_value=1,
+        max_value=1000,
+    ),
     # Auth & RBAC (hot)
     _spec(
         "login_token_ttl_sec",
@@ -1078,6 +1096,7 @@ def apply_runtime_settings(app_state: Any, updated_settings: Settings) -> None:
             tool_result_row_cap=updated_settings.agent_tool_result_row_cap,
             rate_limit_max_runs=updated_settings.agent_rate_limit_max_runs,
             rate_limit_window_sec=updated_settings.agent_rate_limit_window_sec,
+            conversation_context_turns=updated_settings.agent_conversation_context_turns,
         )
 
 

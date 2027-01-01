@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -20,11 +22,22 @@ class _StrictModel(BaseModel):
 
 
 class AskRequest(_StrictModel):
-    """Natural-language question handed to the agent tool loop."""
+    """Natural-language question handed to the agent tool loop.
+
+    ``conversation_id`` opts the run into a stored conversation: the server loads that
+    conversation's recent turns as context and appends this run as its next turn.
+    """
 
     question: str = Field(min_length=1, max_length=2_000)
     dry_run: bool = False
     domain: str | None = Field(default=None, max_length=200)
+    conversation_id: UUID | None = None
+
+
+class CreateConversationRequest(_StrictModel):
+    """Optional title for a new conversation; empty titles derive from the first question."""
+
+    title: str | None = Field(default=None, max_length=100)
 
 
 class RunStartedEvent(BaseModel):
@@ -108,6 +121,9 @@ class RunFinishedEvent(BaseModel):
     usage: LLMUsage = Field(default_factory=LLMUsage)
     duration_ms: int = 0
     error: AgentToolErrorPayload | None = None
+    # Set when the run belonged to a stored conversation; seq is None if the turn could not be saved.
+    conversation_id: str | None = None
+    conversation_seq: int | None = None
 
 
 AgentRunEvent = (
@@ -122,14 +138,103 @@ class AgentRunResult(BaseModel):
     finished: RunFinishedEvent
 
 
+class AgentTurnToolCall(BaseModel):
+    """One tool call of a stored turn, including the arguments and the result the caller saw."""
+
+    turn: int
+    tool: str
+    status: ToolOutcomeStatus
+    error_code: str | None = None
+    duration_ms: int = 0
+    query_id: str | None = None
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    result: dict[str, Any] | None = None
+
+
+class AgentTurnPublic(BaseModel):
+    """Stored turn: one question, its answer, and the run summary."""
+
+    id: UUID
+    seq: int
+    question: str
+    dry_run: bool
+    domain: str | None = None
+    run_id: str
+    trace_id: str
+    status: AgentRunStatus
+    answer: str | None = None
+    governance_status: GovernanceStatus
+    query_ids: list[str] = Field(default_factory=list)
+    tool_calls: list[AgentTurnToolCall] = Field(default_factory=list)
+    usage: LLMUsage = Field(default_factory=LLMUsage)
+    error: AgentToolErrorPayload | None = None
+    duration_ms: int = 0
+    created_at: datetime
+
+    @property
+    def error_code(self) -> str | None:
+        return self.error.error_code if self.error is not None else None
+
+
+class NewConversationTurn(BaseModel):
+    """Runner output persisted as the next turn of a conversation."""
+
+    question: str
+    dry_run: bool = False
+    domain: str | None = None
+    run_id: str
+    trace_id: str
+    status: AgentRunStatus
+    answer: str | None = None
+    governance_status: GovernanceStatus
+    query_ids: list[str] = Field(default_factory=list)
+    tool_calls: list[AgentTurnToolCall] = Field(default_factory=list)
+    usage: LLMUsage = Field(default_factory=LLMUsage)
+    error: AgentToolErrorPayload | None = None
+    duration_ms: int = 0
+
+
+class AgentConversationPublic(BaseModel):
+    """Conversation list entry; turns and their results are never loaded here."""
+
+    id: UUID
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    turn_count: int
+    last_status: AgentRunStatus | None = None
+
+
+class AgentConversationDetail(AgentConversationPublic):
+    """A conversation with its full turn history."""
+
+    turns: list[AgentTurnPublic] = Field(default_factory=list)
+
+
+class AgentConversationPage(BaseModel):
+    """Paginated list of the caller's own conversations."""
+
+    items: list[AgentConversationPublic]
+    total: int
+    limit: int
+    offset: int
+
+
 __all__ = [
+    "AgentConversationDetail",
+    "AgentConversationPage",
+    "AgentConversationPublic",
     "AgentRunEvent",
     "AgentRunResult",
     "AgentRunStatus",
+    "AgentTurnPublic",
+    "AgentTurnToolCall",
     "AnswerEvent",
     "AskRequest",
+    "CreateConversationRequest",
     "GovernanceStatus",
     "LLMUsage",
+    "NewConversationTurn",
     "RunFinishedEvent",
     "RunStartedEvent",
     "ToolCallEvent",

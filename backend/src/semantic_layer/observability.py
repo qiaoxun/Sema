@@ -83,6 +83,11 @@ AGENT_RUN_DURATION_SECONDS = Histogram(
     "sl_agent_run_duration_seconds",
     "End-to-end built-in agent run duration",
 )
+AGENT_CONVERSATION_TURNS_TOTAL = Counter(
+    "sl_agent_conversation_turns_total",
+    "Conversation turns persisted by the built-in agent (saved, failed, or conversation missing)",
+    ["outcome"],
+)
 
 _GUARDRAIL_ERROR_RULES: dict[str, str] = {
     "RLS_CONTEXT_MISSING": "rls",
@@ -345,6 +350,7 @@ def metrics_response() -> Response:
 
 
 __all__ = [
+    "AGENT_CONVERSATION_TURNS_TOTAL",
     "AGENT_LLM_TOKENS_TOTAL",
     "AGENT_RUNS_TOTAL",
     "AGENT_RUN_DURATION_SECONDS",

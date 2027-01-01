@@ -13,8 +13,9 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import dataclass
-from typing import Any, NoReturn
+from dataclasses import dataclass, field
+from typing import Any, NoReturn, Protocol
+from uuid import UUID
 
 from pydantic import ValidationError
 
@@ -22,10 +23,13 @@ from semantic_layer.agent.llm_client import LLMClient, LLMError
 from semantic_layer.agent.models import (
     AgentRunEvent,
     AgentRunStatus,
+    AgentTurnPublic,
+    AgentTurnToolCall,
     AnswerEvent,
     AskRequest,
     GovernanceStatus,
     LLMUsage,
+    NewConversationTurn,
     RunFinishedEvent,
     RunStartedEvent,
     ToolCallEvent,
@@ -35,8 +39,9 @@ from semantic_layer.agent.models import (
 from semantic_layer.agent.prompts import build_system_prompt
 from semantic_layer.agent.tools import TOOL_SCHEMAS, ToolOutcome, execute_tool
 from semantic_layer.auth.context import CallerContext
-from semantic_layer.config import Settings
+from semantic_layer.config import DEFAULT_AGENT_CONVERSATION_CONTEXT_TURNS, Settings
 from semantic_layer.observability import (
+    AGENT_CONVERSATION_TURNS_TOTAL,
     AGENT_LLM_TOKENS_TOTAL,
     AGENT_RUN_DURATION_SECONDS,
     AGENT_RUNS_TOTAL,
@@ -58,6 +63,30 @@ _logger = logging.getLogger(__name__)
 AGENT_TOOL_NAME = "agent_run"
 _GOVERNED_EXECUTION_TOOLS = frozenset({"execute_semantic_query"})
 _EXPLORATORY_EXECUTION_TOOLS = frozenset({"execute_exploratory_query"})
+# Arguments of a replayed tool call are omitted (not truncated) past this size to keep context bounded.
+_CONTEXT_ARGUMENT_CHARS = 2_000
+
+
+class ConversationStore(Protocol):
+    """Persistence the runner needs for stored conversations (satisfied by AgentConversationStore)."""
+
+    async def load_context(
+        self,
+        *,
+        conversation_id: UUID,
+        tenant_id: str,
+        user_id: str,
+        max_turns: int,
+    ) -> list[AgentTurnPublic] | None: ...
+
+    async def append_turn(
+        self,
+        *,
+        conversation_id: UUID,
+        tenant_id: str,
+        user_id: str,
+        turn: NewConversationTurn,
+    ) -> int | None: ...
 
 
 def _new_run_id() -> str:
@@ -133,6 +162,46 @@ def _refused_outcome(*, name: str, payload: dict[str, Any], error_code: str) -> 
     )
 
 
+def _render_prior_turn(turn: AgentTurnPublic) -> str:
+    """Render one stored turn as the assistant's earlier message: its answer plus a tool-call digest.
+
+    Stored results are never replayed; the digest carries only what the model needs to reuse or
+    adjust an earlier query (tool, arguments, outcome, query_id).
+    """
+    if turn.answer:
+        text = turn.answer
+    else:
+        text = (
+            "(No answer was produced in this turn"
+            f"{f': {turn.error.error_code}' if turn.error is not None else ''}.)"
+        )
+    entries: list[str] = []
+    for call in turn.tool_calls:
+        arguments_json = json.dumps(call.arguments, default=str, separators=(",", ":"))
+        entry: dict[str, Any] = {"tool": call.tool, "status": call.status}
+        if call.query_id:
+            entry["query_id"] = call.query_id
+        if call.error_code:
+            entry["error_code"] = call.error_code
+        entry["arguments"] = (
+            call.arguments if len(arguments_json) <= _CONTEXT_ARGUMENT_CHARS
+            else f"<omitted: {len(arguments_json)} chars>"
+        )
+        entries.append(f"- {json.dumps(entry, default=str, separators=(',', ':'))}")
+    if not entries:
+        return text
+    return f"{text}\n\n[Tool calls made in this turn]\n" + "\n".join(entries)
+
+
+def _context_messages(turns: list[AgentTurnPublic]) -> list[dict[str, Any]]:
+    """Chronological user/assistant pairs replayed ahead of the current question."""
+    messages: list[dict[str, Any]] = []
+    for turn in turns:
+        messages.append({"role": "user", "content": turn.question})
+        messages.append({"role": "assistant", "content": _render_prior_turn(turn)})
+    return messages
+
+
 @dataclass(slots=True)
 class PreparedRun:
     """A run that passed validation, configuration, and rate-limit checks."""
@@ -141,6 +210,8 @@ class PreparedRun:
     caller: CallerContext
     run_id: str
     system_prompt: str
+    conversation_id: UUID | None = None
+    context_turns: list[AgentTurnPublic] = field(default_factory=list)
 
 
 class AgentRunner:
@@ -158,6 +229,8 @@ class AgentRunner:
         tool_result_row_cap: int = 50,
         rate_limit_max_runs: int = 10,
         rate_limit_window_sec: int = 60,
+        conversation_store: ConversationStore | None = None,
+        conversation_context_turns: int = DEFAULT_AGENT_CONVERSATION_CONTEXT_TURNS,
         clock: Callable[[], float] | None = None,
     ) -> None:
         if max_turns < 1:
@@ -172,6 +245,8 @@ class AgentRunner:
             raise ValueError("rate_limit_max_runs must be >= 1")
         if rate_limit_window_sec < 1:
             raise ValueError("rate_limit_window_sec must be >= 1")
+        if conversation_context_turns < 1:
+            raise ValueError("conversation_context_turns must be >= 1")
 
         self._service = service
         self._llm = llm_client
@@ -182,6 +257,8 @@ class AgentRunner:
         self._row_cap = tool_result_row_cap
         self._rate_capacity = rate_limit_max_runs
         self._rate_window = rate_limit_window_sec
+        self._conversation_store = conversation_store
+        self._context_turns = conversation_context_turns
         self._clock: Callable[[], float] = clock or time.monotonic
         self._rate_limiter = InMemoryRateLimiter(
             capacity=rate_limit_max_runs,
@@ -196,6 +273,7 @@ class AgentRunner:
         service: AgentToolService,
         settings: Settings,
         audit_sink: AuditSink | None = None,
+        conversation_store: ConversationStore | None = None,
         clock: Callable[[], float] | None = None,
     ) -> AgentRunner:
         """Build an AgentRunner from application Settings; dark until llm_* is configured."""
@@ -209,6 +287,8 @@ class AgentRunner:
             tool_result_row_cap=settings.agent_tool_result_row_cap,
             rate_limit_max_runs=settings.agent_rate_limit_max_runs,
             rate_limit_window_sec=settings.agent_rate_limit_window_sec,
+            conversation_store=conversation_store,
+            conversation_context_turns=settings.agent_conversation_context_turns,
             clock=clock,
         )
 
@@ -226,6 +306,7 @@ class AgentRunner:
         tool_result_row_cap: int,
         rate_limit_max_runs: int,
         rate_limit_window_sec: int,
+        conversation_context_turns: int | None = None,
     ) -> None:
         """Hot-apply settings; the limiter is rebuilt (buckets reset) only when its limits change."""
         self._llm = llm_client
@@ -233,6 +314,8 @@ class AgentRunner:
         self._max_retries_per_tool = max_retries_per_tool
         self._deadline_sec = deadline_sec
         self._row_cap = tool_result_row_cap
+        if conversation_context_turns is not None and conversation_context_turns >= 1:
+            self._context_turns = conversation_context_turns
         if (rate_limit_max_runs, rate_limit_window_sec) != (self._rate_capacity, self._rate_window):
             self._rate_capacity = rate_limit_max_runs
             self._rate_window = rate_limit_window_sec
@@ -284,6 +367,12 @@ class AgentRunner:
                 suggested_fix="Set llm_base_url and llm_model in System Settings.",
                 retryable=False,
             )
+        conversation_id = request.conversation_id
+        context_turns: list[AgentTurnPublic] = []
+        if conversation_id is not None:
+            context_turns = await self._load_conversation_context(
+                conversation_id, caller, run_id, payload=sanitized_payload
+            )
         try:
             await self._rate_limiter.consume(f"{caller.tenant_id}:{caller.user_id}")
         except RateLimitExceeded as exc:
@@ -308,8 +397,69 @@ class AgentRunner:
             request=normalized,
             caller=caller,
             run_id=run_id,
-            system_prompt=build_system_prompt(domain=normalized.domain, dry_run=normalized.dry_run),
+            system_prompt=build_system_prompt(
+                domain=normalized.domain,
+                dry_run=normalized.dry_run,
+                in_conversation=conversation_id is not None,
+            ),
+            conversation_id=conversation_id,
+            context_turns=context_turns,
         )
+
+    async def _load_conversation_context(
+        self,
+        conversation_id: UUID,
+        caller: CallerContext,
+        run_id: str,
+        *,
+        payload: dict[str, Any],
+    ) -> list[AgentTurnPublic]:
+        """Load the recent turns of the caller's conversation; reject the run if it is not theirs."""
+        store = self._conversation_store
+
+        async def reject_not_found() -> NoReturn:
+            await self._reject(
+                run_id=run_id,
+                caller=caller,
+                payload=payload,
+                error_code="CONVERSATION_NOT_FOUND",
+                http_status=404,
+                message="Conversation not found.",
+                details={"conversation_id": str(conversation_id)},
+                suggested_fix=(
+                    "Create a conversation with POST /api/v1/agent/conversations and pass its id, "
+                    "or omit conversation_id."
+                ),
+                retryable=False,
+            )
+
+        if store is None:
+            await reject_not_found()
+        try:
+            loaded = await store.load_context(
+                conversation_id=conversation_id,
+                tenant_id=caller.tenant_id,
+                user_id=caller.user_id,
+                max_turns=self._context_turns,
+            )
+        except Exception as exc:  # noqa: BLE001 — storage faults reject the run before any LLM call
+            _logger.warning(
+                "agent_conversation_context_load_failed",
+                extra={"trace_id": caller.trace_id, "error_type": type(exc).__name__},
+            )
+            await self._reject(
+                run_id=run_id,
+                caller=caller,
+                payload=payload,
+                error_code="AGENT_CONVERSATION_UNAVAILABLE",
+                http_status=503,
+                message="Conversation storage is temporarily unavailable.",
+                details={"error_type": type(exc).__name__},
+                suggested_fix="Retry the question, or omit conversation_id for a one-off run.",
+            )
+        if loaded is None:
+            await reject_not_found()
+        return loaded
 
     async def _reject(
         self,
@@ -369,6 +519,7 @@ class AgentRunner:
 
         usage = LLMUsage(model=llm.model)
         tool_summaries: list[ToolCallSummary] = []
+        tool_records: list[AgentTurnToolCall] = []
         query_ids: list[str] = []
         last_error_code: str | None = None
         consecutive_failures: dict[str, int] = {}
@@ -381,6 +532,8 @@ class AgentRunner:
         error: AgentServiceError | None = None
         answer: str | None = None
         turn = 0
+        conversation_seq: int | None = None
+        turn_persisted = False
 
         def finish(run_status: AgentRunStatus, reason: str, err: AgentServiceError | None) -> None:
             nonlocal status, finish_reason, error
@@ -397,10 +550,52 @@ class AgentRunner:
                 trace_id=trace_id,
             )
 
+        async def persist_turn() -> None:
+            """Best-effort, at-most-once save of this run as the conversation's next turn."""
+            nonlocal conversation_seq, turn_persisted
+            if turn_persisted:
+                return
+            turn_persisted = True
+            store = self._conversation_store
+            conversation_id = prepared.conversation_id
+            if store is None or conversation_id is None:
+                return
+            outcome = "failed"
+            try:
+                conversation_seq = await store.append_turn(
+                    conversation_id=conversation_id,
+                    tenant_id=caller.tenant_id,
+                    user_id=caller.user_id,
+                    turn=NewConversationTurn(
+                        question=request.question,
+                        dry_run=request.dry_run,
+                        domain=request.domain,
+                        run_id=run_id,
+                        trace_id=trace_id,
+                        status=status,
+                        answer=answer,
+                        governance_status=_governance(governed_executed, exploratory_executed),
+                        query_ids=list(query_ids),
+                        tool_calls=list(tool_records),
+                        usage=usage,
+                        error=error.error if error is not None else None,
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                    ),
+                )
+                outcome = "saved" if conversation_seq is not None else "missing"
+            except Exception as exc:  # noqa: BLE001 — persistence must never fail the run itself
+                _logger.warning(
+                    "agent_conversation_turn_persist_failed",
+                    extra={"run_id": run_id, "error_type": type(exc).__name__},
+                )
+            AGENT_CONVERSATION_TURNS_TOTAL.labels(outcome=outcome).inc()
+
         yield RunStartedEvent(run_id=run_id, trace_id=trace_id, dry_run=request.dry_run, model=llm.model)
 
+        # Earlier conversation turns precede the current question as user/assistant pairs.
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": prepared.system_prompt},
+            *_context_messages(prepared.context_turns),
             {"role": "user", "content": request.question},
         ]
 
@@ -409,7 +604,13 @@ class AgentRunner:
                 with trace_span(
                     "agent_run",
                     trace_id=trace_id,
-                    attributes={"sl.run_id": run_id, "sl.dry_run": str(request.dry_run)},
+                    attributes={
+                        "sl.run_id": run_id,
+                        "sl.dry_run": str(request.dry_run),
+                        "sl.conversation_id": (
+                            str(prepared.conversation_id) if prepared.conversation_id else ""
+                        ),
+                    },
                 ):
                     while True:
                         if turn >= self._max_turns:
@@ -578,6 +779,19 @@ class AgentRunner:
                                     query_id=outcome.query_id,
                                 )
                             )
+                            # Stored form keeps the arguments and the result the caller saw.
+                            tool_records.append(
+                                AgentTurnToolCall(
+                                    turn=turn,
+                                    tool=outcome.name,
+                                    status=outcome.status,
+                                    error_code=outcome.error_code,
+                                    duration_ms=outcome.duration_ms,
+                                    query_id=outcome.query_id,
+                                    arguments=_sanitize_mapping(outcome.arguments),
+                                    result=outcome.client_result,
+                                )
+                            )
                             if outcome.query_id and outcome.query_id not in query_ids:
                                 query_ids.append(outcome.query_id)
                             if outcome.status == "success":
@@ -640,6 +854,9 @@ class AgentRunner:
                     ),
                 )
 
+            # Saved before the terminal event so a client refetching the thread finds the turn.
+            await persist_turn()
+
             yield RunFinishedEvent(
                 run_id=run_id,
                 trace_id=trace_id,
@@ -653,9 +870,15 @@ class AgentRunner:
                 usage=usage,
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 error=error.error if error is not None else None,
+                conversation_id=(
+                    str(prepared.conversation_id) if prepared.conversation_id else None
+                ),
+                conversation_seq=conversation_seq,
             )
         finally:
             # Metrics and audit only — never yield here (GeneratorExit forbids it).
+            # A cancelled run still lands in its conversation when the save can complete.
+            await persist_turn()
             duration_ms = int((time.perf_counter() - started) * 1000)
             governance = _governance(governed_executed, exploratory_executed)
             AGENT_RUNS_TOTAL.labels(outcome=status).inc()
@@ -683,6 +906,10 @@ class AgentRunner:
                         "tool_calls": [item.model_dump(mode="json") for item in tool_summaries],
                         "query_ids": query_ids,
                         "answer_chars": len(answer) if answer else 0,
+                        "conversation_id": (
+                            str(prepared.conversation_id) if prepared.conversation_id else None
+                        ),
+                        "conversation_seq": conversation_seq,
                     },
                     status=self._audit_status(status, error),
                     error_code=error.error_code if error is not None else None,
@@ -714,4 +941,4 @@ class AgentRunner:
             )
 
 
-__all__ = ["AGENT_TOOL_NAME", "AgentRunner", "PreparedRun"]
+__all__ = ["AGENT_TOOL_NAME", "AgentRunner", "ConversationStore", "PreparedRun"]

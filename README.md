@@ -56,7 +56,7 @@ flowchart LR
 - **Hybrid Semantic Asset Retrieval:** Combines `pgvector` HNSW vector similarity with `jieba`-tokenized PostgreSQL `tsvector` BM25 via Reciprocal Rank Fusion (RRF), backed by a pluggable OpenAI-compatible embedding client with timeout, circuit breaker, and LRU caching. Includes two-tier `lookup_dimension_values` resolution with RLS enforcement.
 - **Dual-Protocol Agent Tooling:** Full parity between the Streamable HTTP MCP endpoint (`/mcp`), the `semantic-layer-mcp` stdio server (`proxy` or `local` mode), and OpenAPI REST routes (`/api/v1/agent/tools/*`).
   - Exploratory aggregation is a separately authorized, opt-in tool. It accepts only published-model fields and server-derived capabilities, enforces RLS, mandatory filters, partition and execution limits, and labels every dry-run or result **UNVERIFIED**. It never substitutes for a governed metric.
-- **Built-in Agent (`POST /api/v1/agent/ask`):** An optional LLM-backed orchestrator that answers a natural-language question by driving the six tools above in-process through the PRD workflow (search → details → lookup → execute → lineage). It uses OpenAI-compatible native tool calling, runs a bounded loop (one tool call per LLM turn; hot-configurable turn, per-tool retry, and wall-clock caps), and can force every execution call to `dry_run`. Every tool call executes **as the caller** through `AgentToolService`, so RLS, CLS, partition, read-only, timeout, and audit guardrails apply unchanged; the model only ever sees results already redacted for that caller (and at most `SL_AGENT_TOOL_RESULT_ROW_CAP` rows). The feature ships dark until `SL_LLM_BASE_URL` and `SL_LLM_MODEL` are set. The console's **Ask the Agent** page streams the run live over SSE.
+- **Built-in Agent (`POST /api/v1/agent/ask`):** An optional LLM-backed orchestrator that answers a natural-language question by driving the six tools above in-process through the PRD workflow (search → details → lookup → execute → lineage). It uses OpenAI-compatible native tool calling, runs a bounded loop (one tool call per LLM turn; hot-configurable turn, per-tool retry, and wall-clock caps), and can force every execution call to `dry_run`. Every tool call executes **as the caller** through `AgentToolService`, so RLS, CLS, partition, read-only, timeout, and audit guardrails apply unchanged; the model only ever sees results already redacted for that caller (and at most `SL_AGENT_TOOL_RESULT_ROW_CAP` rows). The feature ships dark until `SL_LLM_BASE_URL` and `SL_LLM_MODEL` are set. The console's **Ask the Agent** page streams the run live over SSE and keeps **multi-turn conversations**: follow-ups replay the recent turns as context, and every turn (answer, tool trace, and the results the caller saw) is persisted server-side, private to its owner.
 - **Web Management Console (`frontend/`):** React 19 + TypeScript + Vite + Tailwind CSS v4 SPA featuring:
   - Overview dashboard
   - Data Sources management & physical schema snapshot explorer
@@ -217,10 +217,25 @@ The agent turns one natural-language question into a governed answer. It is open
 | `SL_AGENT_DEADLINE_SEC` | `60` | Wall-clock budget; breach yields `AGENT_DEADLINE_EXCEEDED`. |
 | `SL_AGENT_RATE_LIMIT_MAX_RUNS` / `SL_AGENT_RATE_LIMIT_WINDOW_SEC` | `10` / `60` | Per-caller run bucket (in-memory, per pod). |
 | `SL_AGENT_TOOL_RESULT_ROW_CAP` | `50` | Rows of a tool result shown to the model; clients always receive the full result. |
+| `SL_AGENT_CONVERSATION_CONTEXT_TURNS` | `6` | Most recent stored turns replayed to the model when a run continues a conversation. |
+| `SL_AGENT_CONVERSATION_MAX_PER_USER` | `50` | Conversations kept per user; creating one beyond the cap deletes the oldest (turns included). |
 
 All of these are **hot** settings (System Settings → *Built-in Agent & LLM*, synced across pods). The response is content-negotiated: send `Accept: text/event-stream` to receive `run_started`, `tool_call`, `tool_result`, `answer`, and `run_finished` events live (emitted with `X-Accel-Buffering: no`), or omit it to get one JSON `AgentRunResult`. Once a run has started every outcome is HTTP 200 with a terminal `run_finished` whose `status` is `completed`, `iteration_limit`, `deadline_exceeded`, or `failed`; `governance_status` (`verified` / `unverified` / `mixed` / `none`) is server-derived from which execution tools succeeded and tells the UI when to show the **UNVERIFIED** banner. Each run writes one `agent_run` audit event (question, per-call metadata, token usage, linked `query_id`s) alongside the individual tool-call audit rows that share its `trace_id`.
 
-In the Web Console the same flow is available at **Ask the Agent** (sidebar item `04`, `/agent`): submit a question, watch each tool call stream into a live trace, and read the answer with its governance banner, run summary and the result table of the last execution.
+In the Web Console the same flow is available at **Ask the Agent** (sidebar item `04`, `/agent`): a list of your conversations on the left, the selected thread on the right. Each turn shows the question, the answer with its governance banner and run status; a *Details* toggle expands that turn's tool trace, run summary, and the result table of its last execution, and *Run again* prefills the composer with the same question.
+
+#### Conversations
+
+Persistence is opt-in per run: add `conversation_id` to the `/ask` body and the server loads that conversation's recent turns as context, then appends the run as its next turn (the terminal `run_finished` echoes `conversation_id` and `conversation_seq`; `conversation_seq: null` means the turn could not be saved). Without `conversation_id` nothing is stored — the run is exactly the single-shot request described above.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/v1/agent/conversations` | Create an empty conversation (`{ "title": "optional" }`); an empty title is derived from the first question. |
+| `GET /api/v1/agent/conversations?limit&offset` | List the caller's conversations, newest first, as summaries only. |
+| `GET /api/v1/agent/conversations/{id}` | One conversation with its full turn history; stored results are re-redacted for the reader's *current* SQL visibility. |
+| `DELETE /api/v1/agent/conversations/{id}` | Delete a conversation and its turns (204). |
+
+Conversations are **private to their owner**: every statement is scoped to `(tenant_id, user_id)`, and another user's id is indistinguishable from an unknown one (`CONVERSATION_NOT_FOUND` 404) — answers are computed under the asker's RLS/CLS, so they are never shown to anyone else. What is replayed to the model is bounded: the last `SL_AGENT_CONVERSATION_CONTEXT_TURNS` turns, each as the question, your answer, and a digest of the tool calls made (tool, arguments, outcome, `query_id`) — stored row data is never replayed, the model calls the tools again when it needs data. Each run's `agent_run` audit event records the `conversation_id` and turn sequence alongside its existing fields.
 
 ### Stdio MCP Server (`semantic-layer-mcp`)
 
@@ -237,7 +252,7 @@ For production agents connecting over HTTP, generate a revocable agent-scoped MC
 
 - **Health & Observability:** `GET /healthz`, `GET /readyz`, `GET /metrics`
 - **Auth (`/api/v1/auth`):** `GET /me`, `POST /login`, `POST /change-password`
-- **Agent Tools (`/api/v1/agent`):** `GET /ping`, `POST /tools/search_semantic_assets`, `POST /tools/get_model_details`, `POST /tools/lookup_dimension_values`, `POST /tools/execute_semantic_query`, `POST /tools/execute_exploratory_query`, `POST /tools/explain_query_lineage`, `POST /ask` (built-in agent; SSE or JSON)
+- **Agent Tools (`/api/v1/agent`):** `GET /ping`, `POST /tools/search_semantic_assets`, `POST /tools/get_model_details`, `POST /tools/lookup_dimension_values`, `POST /tools/execute_semantic_query`, `POST /tools/execute_exploratory_query`, `POST /tools/explain_query_lineage`, `POST /ask` (built-in agent; SSE or JSON; optional `conversation_id`), `POST`/`GET /api/v1/agent/conversations`, `GET`/`DELETE /api/v1/agent/conversations/{id}` (owner-private conversations)
 - **Admin (`/api/v1/admin`):**
   - DataSources: `GET/POST /datasources`, `PUT/DELETE /datasources/{id}`, `POST /datasources/{id}/test`, `POST /datasources/{id}/crawl`, `GET /datasources/{id}/snapshots`
   - Models: `GET /models`, `GET /models/{domain}/versions`, `POST /models/{domain}/validate`, `POST|PUT /models/{domain}/publish`, `GET /models/{domain}/export`
@@ -362,7 +377,7 @@ All backend configuration is loaded from `SL_*` environment variables (or `.env`
 | `SL_EMBED_BASE_URL` / `SL_EMBED_MODEL` / `SL_EMBED_API_KEY` | No | `http://localhost:8080/v1` / `BAAI/bge-m3` | OpenAI-compatible embedding service for hybrid search |
 | `SL_SEARCH_W_VEC` / `SL_SEARCH_W_BM25` | No | `0.6` / `0.4` | RRF weights for vector and BM25 search |
 | `SL_LLM_BASE_URL` / `SL_LLM_MODEL` / `SL_LLM_API_KEY` | No | — | Built-in agent LLM (OpenAI-compatible, tool calling); unset keeps the agent dark |
-| `SL_AGENT_*` | No | see above | Agent loop caps, deadline, per-caller rate limit, and model-facing row cap |
+| `SL_AGENT_*` | No | see above | Agent loop caps, deadline, per-caller rate limit, model-facing row cap, and conversation context/retention caps |
 | `SL_MCP_STATELESS_HTTP` | No | `true` | Streamable HTTP MCP stateless mode |
 | `SL_MCP_ALLOWED_HOSTS` / `SL_MCP_ALLOWED_ORIGINS` | No | loopback hosts | MCP transport security allowlists |
 | `SL_OTEL_EXPORTER_OTLP_ENDPOINT` | No | — | Optional OTLP trace exporter endpoint |

@@ -33,10 +33,21 @@ FINAL ANSWER — write in the user's language and always include: the query_id(s
 names used, the time range and filters applied, and any caveat that affects interpretation. Do not reveal SQL \
 unless a tool returned it to you."""
 
+CONVERSATION_PROMPT = """
 
-def build_system_prompt(*, domain: str | None, dry_run: bool) -> str:
-    """Append the optional domain hint and plan-only mode to the base system prompt."""
+CONVERSATION — this run is one turn of an ongoing conversation. The messages before the final user \
+message are earlier turns: the user's questions, your answers, and a digest of the tool calls you \
+made (tool, arguments, outcome, query_id) without their results. Use them to resolve follow-ups \
+such as "now break that down by region": reuse or adjust the earlier DSL instead of re-deriving it, \
+but call the tools again whenever the answer needs data. Never present numbers from earlier turns as \
+if they were fresh; use explain_query_lineage with an earlier query_id when you need its lineage."""
+
+
+def build_system_prompt(*, domain: str | None, dry_run: bool, in_conversation: bool = False) -> str:
+    """Append the optional domain hint, plan-only mode, and conversation context to the base prompt."""
     sections = [SYSTEM_PROMPT]
+    if in_conversation:
+        sections.append(CONVERSATION_PROMPT)
     if domain:
         sections.append(
             f"\n\nSCOPE — the user selected the semantic domain '{domain}'. "
@@ -50,4 +61,4 @@ def build_system_prompt(*, domain: str | None, dry_run: bool) -> str:
     return "".join(sections)
 
 
-__all__ = ["SYSTEM_PROMPT", "build_system_prompt"]
+__all__ = ["CONVERSATION_PROMPT", "SYSTEM_PROMPT", "build_system_prompt"]

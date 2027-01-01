@@ -11,6 +11,8 @@ _DEFAULT_CORS_ALLOWED_ORIGINS: tuple[str, ...] = (
     "http://127.0.0.1:5173",
     "http://localhost:3000",
 )
+DEFAULT_AGENT_CONVERSATION_CONTEXT_TURNS = 6
+DEFAULT_AGENT_CONVERSATION_MAX_PER_USER = 50
 
 
 def parse_string_list(value: Any) -> tuple[str, ...]:
@@ -105,6 +107,12 @@ class Settings(BaseSettings):
     agent_rate_limit_max_runs: int = Field(default=10, ge=1)
     agent_rate_limit_window_sec: int = Field(default=60, ge=1)
     agent_tool_result_row_cap: int = Field(default=50, ge=1, le=500)
+    agent_conversation_context_turns: int = Field(
+        default=DEFAULT_AGENT_CONVERSATION_CONTEXT_TURNS, ge=1, le=20
+    )
+    agent_conversation_max_per_user: int = Field(
+        default=DEFAULT_AGENT_CONVERSATION_MAX_PER_USER, ge=1, le=1000
+    )
 
     # Authentication
     jwt_secret: SecretStr | None = None

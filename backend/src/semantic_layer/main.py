@@ -42,6 +42,7 @@ from semantic_layer.retrieval.search import (
 )
 from semantic_layer.service.agent_service import AgentToolService, AuditSink
 from semantic_layer.storage.admin_audit import AdminAuditStore
+from semantic_layer.storage.agent_conversations import AgentConversationStore
 from semantic_layer.storage.audit import AsyncPostgresAuditSink, PostgresAuditQueryStore
 from semantic_layer.storage.crawler import SchemaCrawler
 from semantic_layer.storage.datasources import PostgresDatasourceStore
@@ -176,6 +177,7 @@ def create_app(
     *,
     agent_service: AgentToolService | None = None,
     agent_runner: AgentRunner | None = None,
+    conversation_store: AgentConversationStore | None = None,
 ) -> FastAPI:
     """Build the FastAPI application with lazy Settings resolution during lifespan."""
     if settings is not None:
@@ -389,12 +391,15 @@ def create_app(
             app_instance.state.rate_limiter = rate_limiter
             if getattr(app_instance.state, "agent_service", None) is None:
                 app_instance.state.agent_service = live_agent_service
+            if getattr(app_instance.state, "agent_conversation_store", None) is None:
+                app_instance.state.agent_conversation_store = AgentConversationStore(meta_db)
             if getattr(app_instance.state, "agent_runner", None) is None:
                 # Dark until llm_base_url/llm_model are configured; inner calls run as the caller.
                 app_instance.state.agent_runner = AgentRunner.from_settings(
                     service=live_agent_service,
                     settings=active_settings,
                     audit_sink=audit_sink,
+                    conversation_store=app_instance.state.agent_conversation_store,
                 )
 
             settings_sync = SystemSettingsSync(
@@ -448,6 +453,8 @@ def create_app(
         application.state.agent_service = agent_service
     if agent_runner is not None:
         application.state.agent_runner = agent_runner
+    if conversation_store is not None:
+        application.state.agent_conversation_store = conversation_store
 
     cors_origins = list(
         settings.cors_allowed_origins
