@@ -4,6 +4,7 @@ import { Link, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
 import { useAuth } from './lib/auth';
 import { useI18n } from './lib/i18n';
+import { AskAgentPage } from './pages/AskAgentPage';
 import { AuditLogsPage } from './pages/AuditLogsPage';
 import { DataSourcesPage } from './pages/DataSourcesPage';
 import { LoginPage } from './pages/LoginPage';
@@ -125,6 +126,7 @@ export function App() {
           }
         />
         <Route path="/playground" element={<PlaygroundPage />} />
+        <Route path="/agent" element={<AskAgentPage />} />
         <Route
           path="/audit"
           element={

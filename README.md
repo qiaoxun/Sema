@@ -56,12 +56,13 @@ flowchart LR
 - **Hybrid Semantic Asset Retrieval:** Combines `pgvector` HNSW vector similarity with `jieba`-tokenized PostgreSQL `tsvector` BM25 via Reciprocal Rank Fusion (RRF), backed by a pluggable OpenAI-compatible embedding client with timeout, circuit breaker, and LRU caching. Includes two-tier `lookup_dimension_values` resolution with RLS enforcement.
 - **Dual-Protocol Agent Tooling:** Full parity between the Streamable HTTP MCP endpoint (`/mcp`), the `semantic-layer-mcp` stdio server (`proxy` or `local` mode), and OpenAPI REST routes (`/api/v1/agent/tools/*`).
   - Exploratory aggregation is a separately authorized, opt-in tool. It accepts only published-model fields and server-derived capabilities, enforces RLS, mandatory filters, partition and execution limits, and labels every dry-run or result **UNVERIFIED**. It never substitutes for a governed metric.
-- **Built-in Agent (`POST /api/v1/agent/ask`):** An optional LLM-backed orchestrator that answers a natural-language question by driving the six tools above in-process through the PRD workflow (search → details → lookup → execute → lineage). It uses OpenAI-compatible native tool calling, runs a bounded loop (one tool call per LLM turn; hot-configurable turn, per-tool retry, and wall-clock caps), and can force every execution call to `dry_run`. Every tool call executes **as the caller** through `AgentToolService`, so RLS, CLS, partition, read-only, timeout, and audit guardrails apply unchanged; the model only ever sees results already redacted for that caller (and at most `SL_AGENT_TOOL_RESULT_ROW_CAP` rows). The feature ships dark until `SL_LLM_BASE_URL` and `SL_LLM_MODEL` are set. The Playground's **Ask the Agent** mode streams the run live over SSE.
+- **Built-in Agent (`POST /api/v1/agent/ask`):** An optional LLM-backed orchestrator that answers a natural-language question by driving the six tools above in-process through the PRD workflow (search → details → lookup → execute → lineage). It uses OpenAI-compatible native tool calling, runs a bounded loop (one tool call per LLM turn; hot-configurable turn, per-tool retry, and wall-clock caps), and can force every execution call to `dry_run`. Every tool call executes **as the caller** through `AgentToolService`, so RLS, CLS, partition, read-only, timeout, and audit guardrails apply unchanged; the model only ever sees results already redacted for that caller (and at most `SL_AGENT_TOOL_RESULT_ROW_CAP` rows). The feature ships dark until `SL_LLM_BASE_URL` and `SL_LLM_MODEL` are set. The console's **Ask the Agent** page streams the run live over SSE.
 - **Web Management Console (`frontend/`):** React 19 + TypeScript + Vite + Tailwind CSS v4 SPA featuring:
   - Overview dashboard
   - Data Sources management & physical schema snapshot explorer
   - Visual & YAML-first Modeling Studio (CodeMirror + React Flow relationship graph, scaffolding from crawled tables, static validation & publish)
-  - Agent Tool Playground / DSL builder (governed metrics, exploratory aggregation, and the natural-language **Ask the Agent** mode)
+  - Agent Tool Sandbox / DSL builder (governed metrics and exploratory aggregation)
+  - Ask the Agent (natural-language questions answered by the built-in agent, streamed live with its tool trace)
   - Query Audit Logs
   - Local User Management (RBAC, forced password change, session revocation, admin audit export)
   - Revocable Agent-Scoped MCP Token management
@@ -103,7 +104,7 @@ flowchart LR
     ├── nginx.conf                # Reverse proxy for /api, /mcp (SSE unbuffered), probes & /metrics
     ├── package.json              # pnpm scripts & dependencies
     ├── src/
-    │   ├── components/           # AppShell, datasource, model studio, playground, user components
+    │   ├── components/           # AppShell, datasource, model studio, sandbox, agent, user components
     │   ├── lib/                  # API clients, auth, i18n, theme, YAML helpers
     │   ├── pages/                # Route pages
     │   └── __tests__/            # Vitest unit/component tests
@@ -218,6 +219,8 @@ The agent turns one natural-language question into a governed answer. It is open
 | `SL_AGENT_TOOL_RESULT_ROW_CAP` | `50` | Rows of a tool result shown to the model; clients always receive the full result. |
 
 All of these are **hot** settings (System Settings → *Built-in Agent & LLM*, synced across pods). The response is content-negotiated: send `Accept: text/event-stream` to receive `run_started`, `tool_call`, `tool_result`, `answer`, and `run_finished` events live (emitted with `X-Accel-Buffering: no`), or omit it to get one JSON `AgentRunResult`. Once a run has started every outcome is HTTP 200 with a terminal `run_finished` whose `status` is `completed`, `iteration_limit`, `deadline_exceeded`, or `failed`; `governance_status` (`verified` / `unverified` / `mixed` / `none`) is server-derived from which execution tools succeeded and tells the UI when to show the **UNVERIFIED** banner. Each run writes one `agent_run` audit event (question, per-call metadata, token usage, linked `query_id`s) alongside the individual tool-call audit rows that share its `trace_id`.
+
+In the Web Console the same flow is available at **Ask the Agent** (sidebar item `04`, `/agent`): submit a question, watch each tool call stream into a live trace, and read the answer with its governance banner, run summary and the result table of the last execution.
 
 ### Stdio MCP Server (`semantic-layer-mcp`)
 

@@ -170,12 +170,12 @@ function findAskCall(fetchMock: ReturnType<typeof stubFetch>): FetchCall | undef
 }
 
 async function askQuestion(user: ReturnType<typeof userEvent.setup>, question = 'What is total GMV?') {
-  await user.click(screen.getByTestId('playground-mode-ask'));
+  await screen.findByTestId('agent-ask-submit');
   await user.type(screen.getByTestId('agent-ask-question'), question);
   await user.click(screen.getByTestId('agent-ask-submit'));
 }
 
-describe('Playground Ask-the-Agent mode', () => {
+describe('Ask the Agent page', () => {
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
@@ -187,14 +187,31 @@ describe('Playground Ask-the-Agent mode', () => {
     vi.restoreAllMocks();
   });
 
+  it('is reached from the sidebar and is no longer a mode of the Sandbox', async () => {
+    const user = userEvent.setup();
+    stubFetch(() => undefined);
+    renderApp(['/playground']);
+
+    await screen.findByTestId('playground-mode-governed');
+    expect(screen.getByTestId('playground-mode-exploratory')).toBeInTheDocument();
+    expect(screen.queryByTestId('playground-mode-ask')).toBeNull();
+
+    const link = within(screen.getByRole('navigation', { name: 'Primary' })).getByRole('link', {
+      name: /Ask the Agent/i,
+    });
+    expect(link).toHaveAttribute('href', '/agent');
+    await user.click(link);
+
+    expect(await screen.findByTestId('agent-ask-panel')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Ask the Agent' })).toBeInTheDocument();
+  });
+
   it('streams run events into a live trace, then renders the answer, governance banner, summary and result table', async () => {
     const user = userEvent.setup();
     const fetchMock = stubFetch(() => sseResponse(HAPPY_EVENTS));
-    renderApp(['/playground']);
+    renderApp(['/agent']);
 
-    await screen.findByTestId('playground-mode-ask');
-    expect(screen.queryByTestId('agent-ask-panel')).toBeNull();
-    await user.click(screen.getByTestId('playground-mode-ask'));
+    await screen.findByTestId('agent-ask-submit');
     expect(screen.getByTestId('agent-ask-trace')).toHaveTextContent('Submit a question');
     expect(screen.getByTestId('agent-ask-submit')).toBeDisabled();
     await askQuestion(user);
@@ -246,10 +263,9 @@ describe('Playground Ask-the-Agent mode', () => {
         },
       ]),
     );
-    renderApp(['/playground']);
-    await screen.findByTestId('playground-mode-ask');
+    renderApp(['/agent']);
+    await screen.findByTestId('agent-ask-submit');
 
-    await user.click(screen.getByTestId('playground-mode-ask'));
     await user.type(screen.getByTestId('agent-ask-question'), 'Plan GMV');
     await user.type(screen.getByTestId('agent-ask-domain'), 'sales');
     await user.click(screen.getByTestId('agent-ask-plan-only'));
@@ -311,9 +327,8 @@ describe('Playground Ask-the-Agent mode', () => {
         },
       ]),
     );
-    renderApp(['/playground']);
+    renderApp(['/agent']);
 
-    await screen.findByTestId('playground-mode-ask');
     await askQuestion(user, 'How many orders?');
 
     await waitFor(() => expect(screen.getByTestId('agent-ask-status')).toHaveTextContent('Completed'));
@@ -365,9 +380,8 @@ describe('Playground Ask-the-Agent mode', () => {
         },
       ]),
     );
-    renderApp(['/playground']);
+    renderApp(['/agent']);
 
-    await screen.findByTestId('playground-mode-ask');
     await askQuestion(user);
 
     await waitFor(() => expect(screen.getByTestId('agent-ask-status')).toHaveTextContent('Turn limit reached'));
@@ -399,9 +413,8 @@ describe('Playground Ask-the-Agent mode', () => {
         { 'X-Trace-Id': 'tr_agent_1' },
       ),
     );
-    renderApp(['/playground']);
+    renderApp(['/agent']);
 
-    await screen.findByTestId('playground-mode-ask');
     await askQuestion(user);
 
     const error = await screen.findByTestId('agent-ask-error');
@@ -427,9 +440,8 @@ describe('Playground Ask-the-Agent mode', () => {
         429,
       ),
     );
-    renderApp(['/playground']);
+    renderApp(['/agent']);
 
-    await screen.findByTestId('playground-mode-ask');
     await askQuestion(user);
 
     const error = await screen.findByTestId('agent-ask-error');

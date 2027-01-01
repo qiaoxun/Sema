@@ -219,6 +219,7 @@ describe('Auth, i18n, Theme, AppShell & Overview', () => {
     expect(within(primaryNav).getByRole('link', { name: /DataSources/i })).toBeInTheDocument();
     expect(within(primaryNav).getByRole('link', { name: /Modeling Studio/i })).toBeInTheDocument();
     expect(within(primaryNav).getByRole('link', { name: /Agent Sandbox/i })).toBeInTheDocument();
+    expect(within(primaryNav).getByRole('link', { name: /Ask the Agent/i })).toHaveAttribute('href', '/agent');
     expect(within(primaryNav).getByRole('link', { name: /Query Audit/i })).toBeInTheDocument();
 
     // Overview health + counters
@@ -291,6 +292,7 @@ describe('Auth, i18n, Theme, AppShell & Overview', () => {
     const primaryNav = screen.getByRole('navigation', { name: 'Primary' });
     expect(within(primaryNav).getByRole('link', { name: /Overview/i })).toBeInTheDocument();
     expect(within(primaryNav).getByRole('link', { name: /Agent Sandbox/i })).toBeInTheDocument();
+    expect(within(primaryNav).getByRole('link', { name: /Ask the Agent/i })).toBeInTheDocument();
 
     expect(within(primaryNav).queryByRole('link', { name: /DataSources/i })).not.toBeInTheDocument();
     expect(within(primaryNav).queryByRole('link', { name: /Modeling Studio/i })).not.toBeInTheDocument();

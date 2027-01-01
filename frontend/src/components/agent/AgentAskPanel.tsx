@@ -1,6 +1,6 @@
 import { AlertCircle, AlertTriangle, CheckCircle2, Clock, Loader2, Sparkles, Square } from 'lucide-react';
 import { useMemo, useRef, useState, type FormEvent } from 'react';
-import { QueryResultPanel } from './QueryResultPanel';
+import { QueryResultPanel } from '../playground/QueryResultPanel';
 import {
   streamAgentAsk,
   type AgentAnswerEvent,

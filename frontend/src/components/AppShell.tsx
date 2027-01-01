@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bot,
   ChevronLeft,
   ChevronRight,
   Compass,
@@ -37,16 +38,17 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/datasources', labelKey: 'nav.datasources', icon: Database, adminOnly: true, code: '01' },
   { to: '/models', labelKey: 'nav.models', icon: FileCode2, adminOnly: true, code: '02' },
   { to: '/playground', labelKey: 'nav.playground', icon: Terminal, adminOnly: false, code: '03' },
-  { to: '/audit', labelKey: 'nav.audit', icon: ScrollText, adminOnly: true, code: '04' },
-  { to: '/users', labelKey: 'nav.users', icon: Users, adminOnly: true, code: '05' },
-  { to: '/tokens', labelKey: 'nav.tokens', icon: KeyRound, adminOnly: true, code: '06' },
+  { to: '/agent', labelKey: 'nav.askAgent', icon: Bot, adminOnly: false, code: '04' },
+  { to: '/audit', labelKey: 'nav.audit', icon: ScrollText, adminOnly: true, code: '05' },
+  { to: '/users', labelKey: 'nav.users', icon: Users, adminOnly: true, code: '06' },
+  { to: '/tokens', labelKey: 'nav.tokens', icon: KeyRound, adminOnly: true, code: '07' },
   {
     to: '/settings',
     labelKey: 'nav.settings',
     icon: SlidersHorizontal,
     adminOnly: true,
     platformAdminOnly: true,
-    code: '07',
+    code: '08',
   },
 ];
 
