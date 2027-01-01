@@ -299,6 +299,22 @@ async def test_domain_hint_and_dry_run_reach_the_system_prompt() -> None:
 
 
 @pytest.mark.asyncio
+async def test_system_prompt_pins_markdown_answers_and_passes_the_answer_through_verbatim() -> None:
+    markdown = "**GMV** is `42` (query `qry_1`).\n\n| status | gmv |\n|---|---|\n| paid | 42 |"
+    llm = _ScriptedLLM(responses=[_answer(markdown)])
+    runner, *_ = _runner(llm)
+    prepared = await runner.prepare({"question": "q"}, _caller())
+    events = await _collect(runner, prepared)
+    system_prompt = llm.calls[0]["messages"][0]["content"]
+    assert "GitHub-flavored Markdown, never HTML" in system_prompt and "pipe table" in system_prompt
+    # The standing answer requirements survive the new format section.
+    assert "query_id(s) you executed" in system_prompt and "Do not reveal SQL" in system_prompt
+    # The server stores and streams the model's text untouched; rendering is the client's job.
+    answer = next(event for event in events if isinstance(event, AnswerEvent))
+    assert answer.text == markdown
+
+
+@pytest.mark.asyncio
 async def test_dry_run_override_forces_both_execution_tools() -> None:
     llm = _ScriptedLLM(
         responses=[
