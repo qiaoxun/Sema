@@ -1,9 +1,22 @@
-import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, Clock, Loader2, RotateCcw, Sparkles } from 'lucide-react';
-import { useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+} from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { QueryResultPanel } from '../playground/QueryResultPanel';
 import { useAuth } from '../../lib/auth';
 import { useI18n } from '../../lib/i18n';
+import { AgentChart } from './AgentChart';
 import { AgentRunTrace, formatDuration } from './AgentRunTrace';
+import { MarkdownAnswer } from './MarkdownAnswer';
 import type { TurnView } from './turnView';
 
 const STATUS_KEY = {
@@ -19,6 +32,40 @@ const GOVERNANCE_KEY = {
   mixed: 'playground.askGovernanceMixed',
   none: 'playground.askGovernanceNone',
 } as const;
+
+/** Copies the answer's Markdown source and confirms for a moment; clipboard failures are silent. */
+function CopyAnswerButton({ text }: { text: string }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+    } catch {
+      // ignore clipboard errors in headless environments
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => void handleCopy()}
+      title={copied ? t('common.copied') : t('agent.copyAnswer')}
+      aria-label={t('agent.copyAnswer')}
+      className={`rounded p-1 hover:bg-[var(--sl-bg)] ${copied ? 'text-[var(--sl-emerald)]' : 'text-[var(--sl-ink-subtle)] hover:text-[var(--sl-accent)]'}`}
+      data-testid="agent-turn-copy"
+    >
+      {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+    </button>
+  );
+}
 
 /** One question (user, right) and its answer (agent, left); details expand inline beneath the answer. */
 export function TurnCard({ view, onRunAgain }: { view: TurnView; onRunAgain?: (question: string) => void }) {
@@ -61,10 +108,15 @@ export function TurnCard({ view, onRunAgain }: { view: TurnView; onRunAgain?: (q
               {waitingForModel ? t('playground.askWaitingForModel') : t('playground.askRunning')}
             </span>
           )}
-          {!view.running && view.status && (
-            <span className={`ml-auto rounded px-1.5 py-0.5 font-semibold normal-case tracking-normal ${statusClass}`} data-testid="agent-ask-status">
-              {t(STATUS_KEY[view.status])}
-            </span>
+          {!view.running && (
+            <div className="ml-auto flex items-center gap-1.5">
+              {view.answer !== null && <CopyAnswerButton text={view.answer} />}
+              {view.status && (
+                <span className={`rounded px-1.5 py-0.5 font-semibold normal-case tracking-normal ${statusClass}`} data-testid="agent-ask-status">
+                  {t(STATUS_KEY[view.status])}
+                </span>
+              )}
+            </div>
           )}
         </div>
 
@@ -79,14 +131,15 @@ export function TurnCard({ view, onRunAgain }: { view: TurnView; onRunAgain?: (q
 
         {view.answer !== null && (
           <>
+            {view.lastExecution && <AgentChart result={view.lastExecution.result} />}
             <div className="rounded-lg border border-[var(--sl-border)] bg-[var(--sl-surface)] px-3.5 py-2.5">
               {view.governance !== 'none' && (
                 <span className={`mb-2 inline-block rounded px-2 py-0.5 text-[11px] font-medium ${governanceClass}`} data-testid="agent-ask-governance">
                   {t(GOVERNANCE_KEY[view.governance])}
                 </span>
               )}
-              <div className="text-sm text-[var(--sl-ink)] whitespace-pre-wrap break-words" data-testid="agent-ask-answer-text">
-                {view.answer}
+              <div data-testid="agent-ask-answer-text">
+                <MarkdownAnswer markdown={view.answer} />
               </div>
             </div>
             {!view.running && onRunAgain && (

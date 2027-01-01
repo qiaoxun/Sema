@@ -62,7 +62,7 @@ flowchart LR
   - Data Sources management & physical schema snapshot explorer
   - Visual & YAML-first Modeling Studio (CodeMirror + React Flow relationship graph, scaffolding from crawled tables, static validation & publish)
   - Agent Tool Sandbox / DSL builder (governed metrics and exploratory aggregation)
-  - Ask the Agent (natural-language questions answered by the built-in agent, streamed live with its tool trace)
+  - Ask the Agent (natural-language questions answered by the built-in agent in Markdown, streamed live with its tool trace, with a chart inferred from the executed result)
   - Query Audit Logs
   - Local User Management (RBAC, forced password change, session revocation, admin audit export)
   - Revocable Agent-Scoped MCP Token management
@@ -223,6 +223,8 @@ The agent turns one natural-language question into a governed answer. It is open
 All of these are **hot** settings (System Settings → *Built-in Agent & LLM*, synced across pods). The response is content-negotiated: send `Accept: text/event-stream` to receive `run_started`, `tool_call`, `tool_result`, `answer`, and `run_finished` events live (emitted with `X-Accel-Buffering: no`), or omit it to get one JSON `AgentRunResult`. Once a run has started every outcome is HTTP 200 with a terminal `run_finished` whose `status` is `completed`, `iteration_limit`, `deadline_exceeded`, or `failed`; `governance_status` (`verified` / `unverified` / `mixed` / `none`) is server-derived from which execution tools succeeded and tells the UI when to show the **UNVERIFIED** banner. Each run writes one `agent_run` audit event (question, per-call metadata, token usage, linked `query_id`s) alongside the individual tool-call audit rows that share its `trace_id`. The model is told to answer in GitHub-flavored Markdown and never HTML — a short summary with the key figures, a pipe table for multi-row results, caveats as bullets — and the server passes that text through untouched; rendering it is the client's job.
 
 In the Web Console the same flow is available at **Ask the Agent** (sidebar item `04`, `/agent`): a list of your conversations on the left, the selected thread on the right. Each turn shows the question, the answer with its governance banner and run status; a *Details* toggle expands that turn's tool trace, run summary, and the result table of its last execution, and *Run again* prefills the composer with the same question.
+
+Answers are rendered as **GitHub-flavored Markdown** (tables, lists, emphasis, inline and fenced code) through `react-markdown` with raw HTML shown as text, never rendered, and a copy button exports the Markdown source. Above the answer the console draws a **chart of the turn's executed result** (ECharts, lazy-loaded only when a chart is shown). The chart is inferred on the client from the result's typed columns — a time dimension becomes a line, a categorical breakdown a bar, a single metric over at most eight categories can also be a pie, and a second dimension with a handful of values becomes one series per value — so its numbers are always the query's own and stored conversations get charts too. A Bar / Line / Pie switcher overrides the choice, the toolbox offers *save as image* and a data view, and results that cannot be drawn legibly (no axis column, more than fifty categories or five hundred time points) simply get no chart.
 
 #### Conversations
 

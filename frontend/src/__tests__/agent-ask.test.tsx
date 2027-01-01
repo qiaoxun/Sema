@@ -16,6 +16,15 @@ import { AuthProvider } from '../lib/auth';
 import { I18nProvider } from '../lib/i18n';
 import { ThemeProvider } from '../lib/theme';
 
+// The ECharts chunk paints to a canvas, which jsdom lacks; the page tests record the option it would receive.
+const chartOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+vi.mock('../components/agent/EChartsBlock', () => ({
+  default: ({ option }: { option: Record<string, unknown> }) => {
+    chartOptions.push(option);
+    return null;
+  },
+}));
+
 function renderApp(initialEntries: string[]) {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -170,6 +179,101 @@ function happyRun(conversationId = 'conv-1', seq = 1): AgentRunEvent[] {
   ];
 }
 
+/** A governed result shaped like the demo warehouse: one categorical dimension, two metrics of very different scale. */
+const regionExecution = {
+  event: 'tool_result',
+  turn: 2,
+  call_id: 'c2',
+  tool: 'execute_semantic_query',
+  status: 'success',
+  duration_ms: 4,
+  error_code: null,
+  result: {
+    query_id: 'qry_region',
+    trace_id: 'tr_agent_1',
+    dry_run: false,
+    columns: [
+      { name: 'customers.region', type: 'string', role: 'dimension', non_additive: false },
+      { name: 'total_revenue', type: 'decimal', role: 'metric', non_additive: false },
+      { name: 'order_count', type: 'integer', role: 'metric', non_additive: false },
+    ],
+    rows: [
+      { 'customers.region': 'NA', total_revenue: '2500.00', order_count: 1 },
+      { 'customers.region': 'APAC', total_revenue: '2000.50', order_count: 2 },
+      { 'customers.region': 'EMEA', total_revenue: '450.25', order_count: 1 },
+    ],
+    row_count: 3,
+    is_truncated: false,
+    truncation_reason: null,
+    execution_time_ms: 4,
+    lineage_summary: { datasource: 'warehouse_demo_pg', applied_filters: [], metric_definitions: {}, compiled_sql: 'SELECT 1' },
+  },
+  llm_rows_shown: 3,
+} as const;
+
+/** What the model writes back for the result above, Markdown table included. */
+const revenueAnswer = [
+  "Here's revenue broken down by customer region:",
+  '',
+  '| Customer region | Total Revenue (USD) | Order Count |',
+  '|---|---|---|',
+  '| NA | 2,500.00 | 1 |',
+  '| APAC | 2,000.50 | 2 |',
+  '| EMEA | 450.25 | 1 |',
+  '',
+  '**Details**',
+  '- **Query ID:** `qry_region`',
+  '',
+  '**Caveats**',
+  '- Totals are small.',
+].join('\n');
+
+function executionRun(
+  execution: typeof regionExecution | typeof statusExecution,
+  answer: string,
+  queryId: string,
+  conversationId = 'conv-1',
+  seq = 1,
+): AgentRunEvent[] {
+  return [
+    { event: 'run_started', run_id: 'run_1', trace_id: 'tr_agent_1', dry_run: false, model: 'test-llm' },
+    { event: 'tool_call', turn: 1, call_id: 'c1', tool: 'search_semantic_assets', arguments: { query: 'revenue' } },
+    searchResult,
+    { event: 'tool_call', turn: 2, call_id: 'c2', tool: 'execute_semantic_query', arguments: { metrics: ['total_revenue'] } },
+    execution,
+    { event: 'answer', text: answer, governance_status: 'verified', query_ids: [queryId] },
+    runFinished({
+      conversation_id: conversationId,
+      conversation_seq: seq,
+      answer,
+      query_ids: [queryId],
+      tool_calls: [
+        { turn: 1, tool: 'search_semantic_assets', status: 'success', error_code: null, duration_ms: 12, query_id: null },
+        { turn: 2, tool: 'execute_semantic_query', status: 'success', error_code: null, duration_ms: 4, query_id: queryId },
+      ],
+    }),
+  ];
+}
+
+/** One metric by status: a breakdown that can also be drawn as a pie. */
+const statusExecution = {
+  ...regionExecution,
+  result: {
+    ...regionExecution.result,
+    query_id: 'qry_status',
+    columns: [
+      { name: 'status', type: 'string', role: 'dimension', non_additive: false },
+      { name: 'order_count', type: 'integer', role: 'metric', non_additive: false },
+    ],
+    rows: [
+      { status: 'PAID', order_count: 2 },
+      { status: 'SHIPPED', order_count: 1 },
+      { status: 'CANCELLED', order_count: 1 },
+    ],
+  },
+  llm_rows_shown: 3,
+} as const;
+
 // ---------------------------------------------------------- conversation stubs
 
 function makeConversation(id: string, title = ''): AgentConversationDetail {
@@ -317,6 +421,7 @@ describe('Ask the Agent page', () => {
     sessionStorage.clear();
     localStorage.setItem('sl_locale', 'en-US');
     sessionStorage.setItem('sl_bearer_token', 'test-jwt');
+    chartOptions.length = 0;
   });
 
   afterEach(() => {
@@ -369,6 +474,9 @@ describe('Ask the Agent page', () => {
     expect(screen.getByTestId('agent-ask-governance')).toHaveTextContent('Verified');
     expect(screen.queryByTestId('agent-ask-running')).toBeNull();
     expect(screen.queryByTestId('agent-turn-not-saved')).toBeNull();
+    // A lone metric has no axis to draw against, so the turn gets no chart.
+    expect(screen.queryByTestId('agent-chart')).toBeNull();
+    expect(screen.queryByTestId('agent-turn-copy')).toBeInTheDocument();
 
     expect(await screen.findAllByTestId('agent-conversation-item')).toHaveLength(1);
     expect(screen.getByTestId('agent-conversation-item')).toHaveTextContent('What is total GMV?');
@@ -408,6 +516,92 @@ describe('Ask the Agent page', () => {
       expect.stringContaining('Now by region'),
     ]);
     expect(screen.getByTestId('agent-conversation-item')).toHaveTextContent('2 turns');
+  });
+
+  it('renders the answer as Markdown and charts the executed result above it', async () => {
+    const user = userEvent.setup();
+    stubAgentApi({ asks: [executionRun(regionExecution, revenueAnswer, 'qry_region')] });
+    renderApp(['/agent']);
+    await screen.findByTestId('agent-conversation-list-empty');
+
+    await askQuestion(user, 'What is revenue by customer region?');
+    await waitFor(() => expect(screen.getAllByTestId('agent-turn')).toHaveLength(1));
+
+    // The pipe table the model wrote is a real table.
+    const answer = screen.getByTestId('agent-ask-answer-text');
+    const table = within(answer).getByRole('table');
+    expect(within(table).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+      'Customer region',
+      'Total Revenue (USD)',
+      'Order Count',
+    ]);
+    expect(within(table).getAllByRole('row')).toHaveLength(4);
+    expect(within(answer).getAllByRole('strong').map((node) => node.textContent)).toEqual(['Details', 'Query ID:', 'Caveats']);
+    expect(within(answer).getByText('qry_region').tagName).toBe('CODE');
+
+    // The chart is drawn from the tool result, not the prose, and sits above the answer.
+    const chart = screen.getByTestId('agent-chart');
+    expect(chart).toHaveAttribute('data-chart-kind', 'bar');
+    expect(chart.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const option = chartOptions.at(-1)!;
+    const series = option.series as Array<{ name: string; type: string; data: unknown[] }>;
+    expect(series.map((entry) => [entry.name, entry.type, entry.data])).toEqual([
+      ['total_revenue', 'bar', [2500, 2000.5, 450.25]],
+      ['order_count', 'bar', [1, 2, 1]],
+    ]);
+    expect((option.xAxis as { data: string[] }).data).toEqual(['NA', 'APAC', 'EMEA']);
+    // Order count is a thousand times smaller than revenue, so it starts toggled off; the legend brings it back.
+    expect((option.legend as { selected: Record<string, boolean> }).selected).toEqual({ order_count: false });
+    // Two metrics share no pie, and without a time dimension there is no line.
+    expect(screen.getByTestId('agent-chart-kind-bar')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByTestId('agent-chart-kind-pie')).toBeNull();
+    expect(screen.queryByTestId('agent-chart-kind-line')).toBeNull();
+  });
+
+  it('charts a stored conversation on open and switches to a pie on request', async () => {
+    const user = userEvent.setup();
+    const stored = makeConversation('conv-7', 'Order count by status');
+    stored.turns.push(storedTurnFrom(executionRun(statusExecution, 'Orders by status.', 'qry_status', 'conv-7', 1), 'Order count by status', 1));
+    stored.turn_count = 1;
+    stored.last_status = 'completed';
+    stubAgentApi({ asks: [], conversations: [stored] });
+    renderApp(['/agent']);
+
+    const item = await screen.findByTestId('agent-conversation-item');
+    await user.click(within(item).getByTestId('agent-conversation-select'));
+
+    const chart = await screen.findByTestId('agent-chart');
+    expect(chart).toHaveAttribute('data-chart-kind', 'bar');
+    expect(screen.getByTestId('agent-chart-kind-bar')).toBeInTheDocument();
+    expect(screen.getByTestId('agent-chart-kind-pie')).toBeInTheDocument();
+    expect(screen.queryByTestId('agent-chart-kind-line')).toBeNull();
+
+    await user.click(screen.getByTestId('agent-chart-kind-pie'));
+    expect(chart).toHaveAttribute('data-chart-kind', 'pie');
+    const pie = (chartOptions.at(-1)!.series as Array<{ type: string; data: Array<{ name: string; value: number }> }>)[0];
+    expect(pie.type).toBe('pie');
+    expect(pie.data).toEqual([
+      { name: 'PAID', value: 2 },
+      { name: 'SHIPPED', value: 1 },
+      { name: 'CANCELLED', value: 1 },
+    ]);
+  });
+
+  it('copies the answer as Markdown source', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    stubAgentApi({ asks: [executionRun(regionExecution, revenueAnswer, 'qry_region')] });
+    renderApp(['/agent']);
+    await screen.findByTestId('agent-conversation-list-empty');
+
+    await askQuestion(user, 'What is revenue by customer region?');
+    await waitFor(() => expect(screen.getAllByTestId('agent-turn')).toHaveLength(1));
+
+    await user.click(screen.getByTestId('agent-turn-copy'));
+    // The table and the emphasis go out as Markdown, not as rendered text.
+    expect(writeText).toHaveBeenCalledWith(revenueAnswer);
+    expect(await screen.findByTitle('Copied')).toBeInTheDocument();
   });
 
   it('sends dry_run=true and the domain hint when plan-only is checked', async () => {
